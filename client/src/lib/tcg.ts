@@ -106,6 +106,8 @@ function cardListUrl(language: "pt" | "en", field: string, value: string, itemsP
 
 let setsIndexPromise: Promise<Map<string, PokemonSetSummary>> | undefined;
 
+const ptSetIds = new Set<string>();
+
 export async function getPokemonSets(language: "pt" | "en" = "pt"): Promise<PokemonSetSummary[]> {
   const raw = await getJson<PokemonSetSummary[]>(`${TCGDEX_API}/${language}/sets`, SETS_TTL);
   return [...raw].reverse();
@@ -120,6 +122,7 @@ async function getSetsOfficialCounts(): Promise<Map<string, PokemonSetSummary>> 
       }
       if (ptRes.status === "fulfilled") {
         for (const s of ptRes.value) {
+          ptSetIds.add(s.id);
           const prev = map.get(s.id);
           map.set(s.id, {
             ...prev,
@@ -150,23 +153,23 @@ export function scoreCandidate(
   let result = 0;
   const name = normalizeText(candidate.name);
   const query = normalizeText(term);
-  if (query && name === query) result += 200;
-  else if (query && name.startsWith(query)) result += 110;
-  else if (query && name.includes(query)) result += 60;
+  if (query && name === query) result += 340;
+  else if (query && name.startsWith(query)) result += 210;
+  else if (query && name.includes(query)) result += 120;
 
   const wanted = collectorNumber ? normalizeCollectorNumber(collectorNumber) : "";
   const actual = normalizeCollectorNumber(candidate.localId);
-  if (wanted && actual === wanted) result += 240;
+  if (wanted && actual === wanted) result += 200;
 
   const setOfficial = candidate.set?.cardCount?.official;
   if (collectorTotal && setOfficial === collectorTotal) {
-    result += 320;
+    result += 300;
   }
 
   if (candidate.language === "pt") result += 8;
   if (candidate.image) result += 15;
   if (typeof candidate.visualScore === "number") {
-    result += Math.round(candidate.visualScore * 3.5);
+    result += Math.round(candidate.visualScore * 3.8);
   }
   return result;
 }
@@ -237,9 +240,10 @@ export async function searchPokemonCards(
       .slice(0, 6)
       .map((s) => s.id);
     for (const setId of matchingSetIds) {
+      const setLang: "pt" | "en" = ptSetIds.has(setId) ? "pt" : "en";
       requests.push({
-        language: "pt",
-        promise: getJson<{ cards?: Array<Omit<CardCandidate, "language">> }>(`${TCGDEX_API}/pt/sets/${encodeURIComponent(setId)}`, SETS_TTL)
+        language: setLang,
+        promise: getJson<{ cards?: Array<Omit<CardCandidate, "language">> }>(`${TCGDEX_API}/${setLang}/sets/${encodeURIComponent(setId)}`, SETS_TTL)
           .then((s) => (s.cards ?? []).map((c) => ({ ...c, set: { id: setId } })))
           .catch(() => []),
       });

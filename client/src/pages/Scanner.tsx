@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertCircle,
   Camera,
@@ -8,9 +8,11 @@ import {
   ChevronUp,
   LoaderCircle,
   RefreshCw,
+  ScanLine,
   ShieldCheck,
   Sparkles,
   Upload,
+  Zap,
 } from "lucide-react";
 import { toast } from "sonner";
 import AppShell from "../components/AppShell";
@@ -26,14 +28,30 @@ import {
   type OCRProgress,
 } from "../lib/ocr";
 import { defaultVariant, formatBRL, formatSourcePrice, getFxRates, priceFor } from "../lib/pricing";
-import { cardImageUrl, getCardDetail, normalizeCollectorNumber, scoreCandidate, searchCards } from "../lib/tcg";
-import { compareFingerprints, computeArtFingerprint, fingerprintFromUrl, selectPrimaryMatches } from "../lib/vision";
+import { cardImageUrl, getCardDetail, normalizeCollectorNumber, normalizeText, scoreCandidate, searchCards } from "../lib/tcg";
+import {
+  analyzeLiveGuideFrame,
+  compareMultiArt,
+  computeMultiArtFingerprints,
+  fingerprintFromUrl,
+  selectPrimaryMatches,
+  trimCardMargins,
+  type MultiArtFingerprint,
+} from "../lib/vision";
+import {
+  ensureVisualIndexLoaded,
+  getVisualIndexStats,
+  searchVisualIndex,
+  type VisualIndexStats,
+} from "../lib/visual-index";
 
 const TIPS = [
-  "Apoie a carta sobre superfície neutra com boa luz, evitando reflexo direto no foil.",
-  "Alinhe a moldura com o título no topo (ESTÁGIO / Nome) e o número no rodapé (ex.: 054/086).",
-  "O scanner combina leitura OCR multi-zona + assinatura visual da arte para achar o set exato.",
+  "Com Auto-Captura ativa, apenas centralize a carta firme por ~1s — o scanner dispara sozinho sem tocar em botões.",
+  "Evite reflexo direto no foil; incline levemente a carta se a luz do teto estourar na ilustração.",
+  "O motor combina nitidez em tempo real + corte de margens + 4 zonas visuais (Normal/Full-Art) + OCR de dígitos 054/086.",
 ];
+
+type AutoState = "idle" | "focusing" | "locked" | "paused";
 
 export default function ScannerPage() {
   const { addCard, marketPref } = useCollection();
@@ -43,13 +61,19 @@ export default function ScannerPage() {
   const streamRef = useRef<MediaStream | null>(null);
   const resultsRef = useRef<HTMLElement>(null);
 
+  const prevSigRef = useRef<Float64Array | null>(null);
+  const steadyStreakRef = useRef(0);
+  const clearStreakRef = useRef(0);
+
   const [cameraOn, setCameraOn] = useState(false);
+  const [autoCapture, setAutoCapture] = useState(true);
+  const [autoState, setAutoState] = useState<AutoState>("idle");
   const [facingMode, setFacingMode] = useState<"environment" | "user">("environment");
   const [cameraError, setCameraError] = useState("");
   const [processing, setProcessing] = useState(false);
   const [ocrProgress, setOcrProgress] = useState<OCRProgress>({ status: "", progress: 0 });
   const [previewUrl, setPreviewUrl] = useState("");
-  const [capturedFp, setCapturedFp] = useState<Int8Array | null>(null);
+  const [capturedFp, setCapturedFp] = useState<MultiArtFingerprint | null>(null);
 
   const [recognizedText, setRecognizedText] = useState("");
   const [confidence, setConfidence] = useState(0);
@@ -64,11 +88,13 @@ export default function ScannerPage() {
   const [showAlternatives, setShowAlternatives] = useState(false);
   const [winnerDetail, setWinnerDetail] = useState<CardDetail | null>(null);
   const [rates, setRates] = useState<FxRates>();
+  const [indexStats, setIndexStats] = useState<VisualIndexStats>(() => getVisualIndexStats());
 
   const partitioned = useMemo(() => selectPrimaryMatches(candidates), [candidates]);
 
   useEffect(() => {
     void getFxRates(false).then(setRates).catch(() => undefined);
+    void ensureVisualIndexLoaded().then(setIndexStats).catch(() => undefined);
   }, []);
 
   useEffect(() => {
@@ -90,20 +116,25 @@ export default function ScannerPage() {
     };
   }, [partitioned.primary, partitioned.isExact]);
 
-  const stopCamera = () => {
+  const stopCamera = useCallback(() => {
     streamRef.current?.getTracks().forEach((track) => track.stop());
     streamRef.current = null;
     if (videoRef.current) videoRef.current.srcObject = null;
     setCameraOn(false);
-  };
+    setAutoState("idle");
+    steadyStreakRef.current = 0;
+    prevSigRef.current = null;
+  }, []);
 
-  useEffect(() => () => stopCamera(), []);
+  useEffect(() => () => stopCamera(), [stopCamera]);
 
   const startCamera = async (nextFacing = facingMode) => {
     setCameraError("");
     stopCamera();
     if (!window.isSecureContext && location.hostname !== "localhost" && location.hostname !== "127.0.0.1") {
-      setCameraError("A câmera ao vivo exige HTTPS fora do computador principal. Clique em 'Enviar foto' ao lado para tirar a foto direto pela câmera do celular!");
+      setCameraError(
+        "A câmera ao vivo exige HTTPS fora do computador principal. No GitHub Pages (HTTPS) ela abre direto; em HTTP use 'Enviar foto'.",
+      );
       return;
     }
     if (!navigator.mediaDevices?.getUserMedia) {
@@ -113,7 +144,11 @@ export default function ScannerPage() {
     try {
       const stream = await navigator.mediaDevices.getUserMedia({
         audio: false,
-        video: { facingMode: { ideal: nextFacing }, width: { ideal: 1280 }, height: { ideal: 960 } },
+        video: {
+          facingMode: { ideal: nextFacing },
+          width: { ideal: 1920 },
+          height: { ideal: 1080 },
+        },
       });
       streamRef.current = stream;
       if (videoRef.current) {
@@ -121,137 +156,266 @@ export default function ScannerPage() {
         await videoRef.current.play();
       }
       setCameraOn(true);
+      setAutoState("idle");
     } catch {
       setCameraError("Não consegui abrir a câmera. Verifique as permissões ou envie uma foto da carta.");
     }
   };
 
-  const rankWithVisual = async (
-    rawList: CardCandidate[],
-    fp: Int8Array | null,
-    targetNum?: string,
-    targetTotal?: number,
-    cleanName?: string,
-  ): Promise<CardCandidate[]> => {
-    const wantedNum = targetNum ? normalizeCollectorNumber(targetNum) : "";
+  const rankWithVisual = useCallback(
+    async (
+      rawList: CardCandidate[],
+      fp: MultiArtFingerprint | null,
+      targetNum?: string,
+      targetTotal?: number,
+      cleanName?: string,
+    ): Promise<CardCandidate[]> => {
+      const wantedNum = targetNum ? normalizeCollectorNumber(targetNum) : "";
+      const normQuery = cleanName ? normalizeText(cleanName) : "";
+      const nameMatches = normQuery
+        ? rawList.filter((c) => normalizeText(c.name).includes(normQuery))
+        : [];
+      const prioritized = nameMatches.length >= 2 ? nameMatches : rawList;
+      const topHead = prioritized.slice(0, 24);
+      const topKeys = new Set(topHead.map((c) => `${c.language}:${c.id}`));
+      const tail = rawList.filter((c) => !topKeys.has(`${c.language}:${c.id}`));
 
-    // Enriquece até 24 melhores candidatos textuais com similaridade visual da arte + selo de match
-    const topHead = rawList.slice(0, 24);
-    const tail = rawList.slice(24);
+      const enrichedHead = await Promise.all(
+        topHead.map(async (c) => {
+          const reasons: string[] = [];
+          const actualNum = normalizeCollectorNumber(c.localId);
+          const setOfficial = c.set?.cardCount?.official;
+          if (wantedNum && actualNum === wantedNum) {
+            reasons.push(targetTotal && setOfficial === targetTotal ? "Nº + Total batem" : "Nº bate");
+          }
 
-    const enrichedHead = await Promise.all(
-      topHead.map(async (c) => {
-        const reasons: string[] = [];
-        const actualNum = normalizeCollectorNumber(c.localId);
-        const setOfficial = c.set?.cardCount?.official;
-        if (wantedNum && actualNum === wantedNum) {
-          reasons.push(targetTotal && setOfficial === targetTotal ? "Nº + Total batem" : "Nº bate");
-        }
+          let visualScore: number | undefined;
+          if (fp && c.image) {
+            const url = cardImageUrl(c.image, "low");
+            if (url) {
+              const refFp = await fingerprintFromUrl(url);
+              if (refFp) {
+                visualScore = compareMultiArt(fp, refFp);
+              }
+            }
+          }
 
-        let visualScore: number | undefined;
-        if (fp && c.image) {
-          const url = cardImageUrl(c.image, "low");
-          if (url) {
-            const refFp = await fingerprintFromUrl(url);
-            if (refFp) {
-              visualScore = compareFingerprints(fp, refFp);
+          return {
+            ...c,
+            visualScore,
+            matchReason: reasons.join(" · ") || undefined,
+          };
+        }),
+      );
+
+      return [...enrichedHead, ...tail].sort(
+        (a, b) => scoreCandidate(b, cleanName ?? "", targetNum, targetTotal) - scoreCandidate(a, cleanName ?? "", targetNum, targetTotal),
+      );
+    },
+    [],
+  );
+
+  const lookupCandidates = useCallback(
+    async (
+      term: string,
+      collectorNumber?: string,
+      collectorTotalStr?: string,
+      fp: MultiArtFingerprint | null = capturedFp,
+      fillMissingMeta = false,
+    ) => {
+      const clean = term.trim();
+      const num = collectorNumber?.trim();
+      const tot = collectorTotalStr ? Number(collectorTotalStr) || undefined : undefined;
+      if (!clean && !num) return;
+
+      setSearching(true);
+      setSearchError("");
+      setShowAlternatives(false);
+      setWinnerDetail(null);
+      try {
+        const initial = await searchCards(clean, num, tot, "pokemon");
+        const ranked = await rankWithVisual(initial, fp, num, tot, clean);
+        setCandidates(ranked);
+
+        if (fillMissingMeta) {
+          const part = selectPrimaryMatches(ranked);
+          const top = part.primary[0];
+          if (part.isExact && part.primary.length === 1 && top) {
+            const strongArt = (top.visualScore ?? 0) >= 88;
+            if ((!num || strongArt) && top.localId) setNumberQuery(top.localId);
+            if ((!tot || strongArt) && top.set?.cardCount?.official) {
+              setTotalQuery(String(top.set.cardCount.official).padStart(3, "0"));
             }
           }
         }
+      } catch (error) {
+        setCandidates([]);
+        setSearchError(error instanceof Error ? error.message : "Não consegui consultar o catálogo.");
+      } finally {
+        setSearching(false);
+      }
+    },
+    [capturedFp, rankWithVisual],
+  );
 
-        return {
-          ...c,
-          visualScore,
-          matchReason: reasons.join(" · ") || undefined,
-        };
-      }),
-    );
+  const scanCanvas = useCallback(
+    async (rawCanvas: HTMLCanvasElement, fromAuto = false) => {
+      setProcessing(true);
+      setCandidates([]);
+      setSearchError("");
+      setShowAlternatives(false);
+      setWinnerDetail(null);
 
-    return [...enrichedHead, ...tail].sort(
-      (a, b) => scoreCandidate(b, cleanName ?? "", targetNum, targetTotal) - scoreCandidate(a, cleanName ?? "", targetNum, targetTotal),
-    );
-  };
+      // Aparar margens externas vazias ao redor da carta melhora alinhamento do OCR + arte
+      const canvas = trimCardMargins(rawCanvas);
+      setPreviewUrl(canvas.toDataURL("image/jpeg", 0.92));
 
-  const lookupCandidates = async (
-    term: string,
-    collectorNumber?: string,
-    collectorTotalStr?: string,
-    fp: Int8Array | null = capturedFp,
-    fillMissingMeta = false,
-  ) => {
-    const clean = term.trim();
-    const num = collectorNumber?.trim();
-    const tot = collectorTotalStr ? Number(collectorTotalStr) || undefined : undefined;
-    if (!clean && !num) return;
+      const artFp = computeMultiArtFingerprints(canvas, canvas.width, canvas.height);
+      setCapturedFp(artFp);
+      const turboResults = artFp && indexStats.ready ? searchVisualIndex(artFp, 24) : [];
 
-    setSearching(true);
-    setSearchError("");
-    setShowAlternatives(false);
-    setWinnerDetail(null);
-    try {
-      const initial = await searchCards(clean, num, tot, "pokemon");
-      const ranked = await rankWithVisual(initial, fp, num, tot, clean);
-      setCandidates(ranked);
+      try {
+        // 1. Modo Turbo: comparação direta contra todo o catálogo em IndexedDB (< 30 ms, zero OCR prévio!)
+        if (turboResults.length > 0) {
+          const turboPart = selectPrimaryMatches(turboResults);
+          const top = turboResults[0];
 
-      if (fillMissingMeta) {
-        const part = selectPrimaryMatches(ranked);
-        const top = part.primary[0];
-        if (part.isExact && part.primary.length === 1 && top) {
-          const strongArt = (top.visualScore ?? 0) >= 90;
-          if ((!num || strongArt) && top.localId) setNumberQuery(top.localId);
-          if ((!tot || strongArt) && top.set?.cardCount?.official) {
-            setTotalQuery(String(top.set.cardCount.official).padStart(3, "0"));
+          if (top && (top.visualScore ?? 0) >= 82 && turboPart.isExact && turboPart.primary.length === 1) {
+            if (typeof navigator.vibrate === "function") {
+              try {
+                navigator.vibrate(45);
+              } catch {
+                // ignore vibrate restriction
+              }
+            }
+            setCandidates(turboResults);
+            setConfidence(top.visualScore ?? 95);
+            setNameQuery(top.name);
+            setNumberQuery(top.localId);
+            if (top.set?.cardCount?.official) {
+              setTotalQuery(String(top.set.cardCount.official).padStart(3, "0"));
+            }
+            setRecognizedText(`[Modo Turbo Instantâneo (${indexStats.count} cartas em IndexedDB) — match visual direto sem OCR prévio]`);
+            if (!fromAuto) {
+              setTimeout(() => resultsRef.current?.scrollIntoView({ behavior: "smooth", block: "start" }), 60);
+            } else {
+              setAutoState("paused");
+              clearStreakRef.current = 0;
+            }
+            return;
           }
         }
+
+        // 2. Apoio / Desempate: Tesseract OCR quando houver gêmeos visuais ou arte abaixo de 82%
+        const result = await recognizeCardImage(canvas, setOcrProgress);
+        const clues = extractOCRClues(result.text, result.headerText, result.footerText);
+        setRecognizedText(result.text);
+        setConfidence(Math.round(result.confidence));
+        setNameQuery(clues.name);
+        setNumberQuery(clues.collectorNumber);
+        setTotalQuery(clues.collectorTotal);
+
+        if (!fromAuto) {
+          setTimeout(() => resultsRef.current?.scrollIntoView({ behavior: "smooth", block: "start" }), 60);
+        }
+
+        if (clues.name || clues.collectorNumber) {
+          try {
+            await lookupCandidates(clues.name, clues.collectorNumber, clues.collectorTotal, artFp, true);
+          } catch {
+            // Se estiver offline no modo PWA, aproveita os candidatos do índice visual local ranqueados com OCR
+            if (turboResults.length > 0) {
+              const totNum = clues.collectorTotal ? Number(clues.collectorTotal) || undefined : undefined;
+              const reranked = [...turboResults].sort(
+                (a, b) => scoreCandidate(b, clues.name, clues.collectorNumber, totNum) - scoreCandidate(a, clues.name, clues.collectorNumber, totNum),
+              );
+              setSearchError("");
+              setCandidates(reranked);
+            }
+          }
+          if (fromAuto) {
+            setAutoState("paused");
+            clearStreakRef.current = 0;
+          }
+        } else if (turboResults.length > 0) {
+          setCandidates(turboResults);
+          if (fromAuto) {
+            setAutoState("idle");
+            steadyStreakRef.current = 0;
+          }
+        } else {
+          setSearchError("Não consegui ler nome ou número nítidos. Digite abaixo ou aproxime a carta.");
+          if (fromAuto) {
+            setAutoState("idle");
+            steadyStreakRef.current = 0;
+          }
+        }
+      } catch (error) {
+        const msg = error instanceof Error ? error.message : "Não consegui analisar esta imagem.";
+        setSearchError(msg);
+        toast.error(msg);
+        if (fromAuto) setAutoState("idle");
+      } finally {
+        setProcessing(false);
       }
-    } catch (error) {
-      setCandidates([]);
-      setSearchError(error instanceof Error ? error.message : "Não consegui consultar o catálogo.");
-    } finally {
-      setSearching(false);
-    }
-  };
+    },
+    [indexStats.count, indexStats.ready, lookupCandidates],
+  );
 
-  const scanCanvas = async (canvas: HTMLCanvasElement) => {
-    setProcessing(true);
-    setCandidates([]);
-    setSearchError("");
-    setShowAlternatives(false);
-    setWinnerDetail(null);
-    setPreviewUrl(canvas.toDataURL("image/jpeg", 0.9));
+  // Loop contínuo de Auto-Captura sem precisar clicar no botão
+  useEffect(() => {
+    if (!cameraOn || !autoCapture || processing || searching) return;
 
-    const artFp = computeArtFingerprint(canvas, canvas.width, canvas.height);
-    setCapturedFp(artFp);
+    const timer = window.setInterval(() => {
+      const video = videoRef.current;
+      const guide = guideRef.current;
+      if (!video || !guide) return;
 
-    try {
-      const result = await recognizeCardImage(canvas, setOcrProgress);
-      const clues = extractOCRClues(result.text, result.headerText, result.footerText);
-      setRecognizedText(result.text);
-      setConfidence(Math.round(result.confidence));
-      setNameQuery(clues.name);
-      setNumberQuery(clues.collectorNumber);
-      setTotalQuery(clues.collectorTotal);
+      const metrics = analyzeLiveGuideFrame(video, guide, prevSigRef.current);
+      if (!metrics) return;
+      prevSigRef.current = metrics.signature;
 
-      setTimeout(() => resultsRef.current?.scrollIntoView({ behavior: "smooth", block: "start" }), 60);
+      if (autoState === "paused") {
+        // Quando usuário retira a carta da frente da câmera por ~0.8s, rearma automaticamente para a próxima
+        if (!metrics.cardReady) {
+          clearStreakRef.current += 1;
+          if (clearStreakRef.current >= 3) {
+            steadyStreakRef.current = 0;
+            clearStreakRef.current = 0;
+            setAutoState("idle");
+          }
+        } else {
+          clearStreakRef.current = 0;
+        }
+        return;
+      }
 
-      if (clues.name || clues.collectorNumber) {
-        await lookupCandidates(clues.name, clues.collectorNumber, clues.collectorTotal, artFp, true);
+      if (metrics.cardReady && metrics.steady) {
+        steadyStreakRef.current += 1;
+        if (steadyStreakRef.current === 1) setAutoState("focusing");
+        if (steadyStreakRef.current >= 3) {
+          steadyStreakRef.current = 0;
+          setAutoState("locked");
+          try {
+            const snap = captureGuideFromVideo(video, guide);
+            void scanCanvas(snap, true);
+          } catch {
+            setAutoState("idle");
+          }
+        }
       } else {
-        setSearchError("Não consegui ler nome ou número nítidos. Digite o nome ou número abaixo e clique em Buscar.");
+        steadyStreakRef.current = Math.max(0, steadyStreakRef.current - 1);
+        if (steadyStreakRef.current === 0) setAutoState("idle");
       }
-    } catch (error) {
-      const msg = error instanceof Error ? error.message : "Não consegui analisar esta imagem.";
-      setSearchError(msg);
-      toast.error(msg);
-    } finally {
-      setProcessing(false);
-    }
-  };
+    }, 260);
+
+    return () => window.clearInterval(timer);
+  }, [cameraOn, autoCapture, processing, searching, autoState, scanCanvas]);
 
   const handleCapture = async () => {
     if (!videoRef.current || !guideRef.current) return;
     try {
-      await scanCanvas(captureGuideFromVideo(videoRef.current, guideRef.current));
+      await scanCanvas(captureGuideFromVideo(videoRef.current, guideRef.current), false);
     } catch (error) {
       toast.error(error instanceof Error ? error.message : "Ajuste a câmera e tente de novo.");
     }
@@ -260,7 +424,7 @@ export default function ScannerPage() {
   const handleUpload = async (file?: File) => {
     if (!file) return;
     try {
-      await scanCanvas(await fileToCanvas(file));
+      await scanCanvas(await fileToCanvas(file), false);
     } catch {
       toast.error("Não consegui ler essa imagem.");
     }
@@ -276,22 +440,42 @@ export default function ScannerPage() {
     setSelected(null);
   };
 
+  const guideCaption = !cameraOn
+    ? "ALINHE NOME NO TOPO E Nº NO RODAPÉ"
+    : !autoCapture
+      ? "MODO MANUAL · CLIQUE EM CAPTURAR"
+      : autoState === "locked"
+        ? "FOCO TRAVADO · IDENTIFICANDO…"
+        : autoState === "focusing"
+          ? "CARTA DETECTADA · FIRME PARA LER…"
+          : autoState === "paused"
+            ? "PRONTO! RETIRE A CARTA P/ PRÓXIMA"
+            : "AUTO-CAPTURA · CENTRALIZE A CARTA";
+
   return (
     <AppShell>
       <div className="page-heading scanner-heading">
         <div>
           <span className="eyebrow">
-            <Camera size={13} /> LEITURA INTELIGENTE (OCR + ARTE)
+            <Camera size={13} /> AUTO-CAPTURA + MULTI-ZONA + OCR
           </span>
           <h1>Escanear carta física</h1>
           <p>
-            Capture pela câmera ou envie uma foto nítida. O scanner lê cabeçalho + rodapé (ex.: <code>054/086</code>) e
-            ranqueia os resultados comparando a ilustração.
+            Aponte a câmera com <strong>Auto-Captura</strong> (lê e identifica sozinho ao estabilizar) ou envie uma
+            foto. O motor combina 4 janelas da arte + leitura numérica de dígitos (<code>054/086</code>).
           </p>
         </div>
-        <span className="privacy-pill">
-          <ShieldCheck size={14} /> Processamento local no navegador
-        </span>
+        <div className="scanner-badges-col">
+          <span className="privacy-pill">
+            <ShieldCheck size={14} /> Processamento local no navegador
+          </span>
+          <span className={`turbo-pill ${indexStats.ready ? "is-ready" : ""}`}>
+            <Zap size={13} />
+            {indexStats.ready
+              ? `Modo Turbo: ${indexStats.count.toLocaleString("pt-BR")} cartas (${indexStats.source === "indexeddb" ? "Offline OK" : "Em cache"})`
+              : "Carregando índice turbo…"}
+          </span>
+        </div>
       </div>
 
       <section className="scanner-layout">
@@ -301,10 +485,24 @@ export default function ScannerPage() {
               <span className="camera-step">ETAPA 1</span>
               <h2>Enquadre ou envie a foto</h2>
             </div>
-            <span className="camera-status">
-              <i className={cameraOn ? "status-live" : ""} />
-              {cameraOn ? "Câmera ligada" : "Câmera desligada"}
-            </span>
+            <div className="camera-head-right">
+              <button
+                type="button"
+                className={`auto-toggle-pill ${autoCapture ? "is-on" : ""}`}
+                onClick={() => {
+                  setAutoCapture((v) => !v);
+                  steadyStreakRef.current = 0;
+                  setAutoState("idle");
+                }}
+              >
+                <ScanLine size={13} />
+                {autoCapture ? "Auto-Captura ON" : "Modo Manual"}
+              </button>
+              <span className="camera-status">
+                <i className={cameraOn ? "status-live" : ""} />
+                {cameraOn ? "Câmera ligada" : "Desligada"}
+              </span>
+            </div>
           </div>
 
           <div className="camera-viewport-wrap">
@@ -315,15 +513,19 @@ export default function ScannerPage() {
                   <Camera size={28} />
                 </div>
                 <strong>A câmera está desligada</strong>
-                <span>Ligue quando estiver pronto ou envie uma imagem da carta.</span>
+                <span>Ligue no celular (HTTPS) para leitura automática sem botão ou envie uma imagem.</span>
               </div>
             )}
-            <div ref={guideRef} className="scan-guide" aria-hidden="true">
+            <div
+              ref={guideRef}
+              className={`scan-guide ${autoState === "focusing" ? "is-focusing" : ""} ${autoState === "locked" ? "is-locked" : ""}`}
+              aria-hidden="true"
+            >
               <span className="guide-corner corner-tl" />
               <span className="guide-corner corner-tr" />
               <span className="guide-corner corner-bl" />
               <span className="guide-corner corner-br" />
-              <span className="guide-caption">ALINHE NOME NO TOPO E Nº NO RODAPÉ</span>
+              <span className="guide-caption">{guideCaption}</span>
             </div>
           </div>
 
@@ -333,11 +535,18 @@ export default function ScannerPage() {
                 <button
                   type="button"
                   className="button-primary camera-main-button"
-                  onClick={() => void handleCapture()}
+                  onClick={() => {
+                    if (autoState === "paused") {
+                      steadyStreakRef.current = 0;
+                      setAutoState("idle");
+                    } else {
+                      void handleCapture();
+                    }
+                  }}
                   disabled={processing}
                 >
                   {processing ? <LoaderCircle size={17} className="spin" /> : <Camera size={17} />}
-                  {processing ? "Lendo…" : "Capturar"}
+                  {processing ? "Lendo…" : autoState === "paused" ? "Ler próxima agora" : "Capturar manual"}
                 </button>
                 <button
                   type="button"
@@ -386,7 +595,9 @@ export default function ScannerPage() {
               }}
             />
           </div>
-          <p className="camera-hint">Dica: use fotos nítidas e evite reflexo direto sobre o texto inferior.</p>
+          <p className="camera-hint">
+            Dica: mantenha a carta firme dentro da moldura por ~1 segundo para disparar sozinho.
+          </p>
           {cameraError && (
             <p className="inline-error">
               <AlertCircle size={15} /> {cameraError}
@@ -410,8 +621,8 @@ export default function ScannerPage() {
           <div className="local-ocr-note">
             <ShieldCheck size={16} />
             <p>
-              O motor Tesseract PT+EN e a impressão visual da arte rodam no seu próprio computador — nenhuma foto sua é
-              enviada para fora.
+              Tesseract PT+EN em linha única + 4 impressões visuais rodam 100% no aparelho — zero envio de fotos para
+              fora.
             </p>
           </div>
         </aside>
@@ -422,7 +633,7 @@ export default function ScannerPage() {
           <div className="progress-heading">
             <LoaderCircle size={18} className="spin" />
             <div>
-              <strong>Lendo cabeçalho, rodapé e assinatura visual…</strong>
+              <strong>Lendo nome, dígitos do set e 4 zonas da arte…</strong>
               <small>{ocrProgress.status || "Analisando zonas da carta"}</small>
             </div>
             <span>{Math.round((ocrProgress.progress || 0.25) * 100)}%</span>
@@ -448,7 +659,7 @@ export default function ScannerPage() {
               className="scan-review-fields scan-review-fields-3"
               onSubmit={(event) => {
                 event.preventDefault();
-                void lookupCandidates(nameQuery, numberQuery, totalQuery, capturedFp);
+                void lookupCandidates(nameQuery, numberQuery, totalQuery, capturedFp, true);
               }}
             >
               <div className={`confidence-chip ${confidence < 50 ? "confidence-low" : ""}`}>

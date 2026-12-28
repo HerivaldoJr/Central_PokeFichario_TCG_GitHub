@@ -232,13 +232,19 @@ h2 { font-size: 23px; font-weight: 700; letter-spacing: -.65px; }
 .candidate-arrow { flex-shrink: 0; color: #aaa1d1; }
 
 .scanner-heading { align-items: center; margin-bottom: 27px; }
-.privacy-pill { display: inline-flex; align-items: center; gap: 7px; padding: 9px 11px; border: 1px solid rgba(167,234,240,.15); border-radius: 999px; background: rgba(37,78,88,.16); color: #b9e2e6; font-size: 10px; font-weight: 700; white-space: nowrap; }
+.scanner-badges-col { display: flex; flex-direction: column; align-items: flex-end; gap: 7px; }
+.privacy-pill, .turbo-pill { display: inline-flex; align-items: center; gap: 7px; padding: 8px 12px; border: 1px solid rgba(167,234,240,.15); border-radius: 999px; background: rgba(37,78,88,.16); color: #b9e2e6; font-size: 10px; font-weight: 700; white-space: nowrap; }
+.turbo-pill { border-color: rgba(201,190,255,.18); background: rgba(41,43,77,.6); color: #b8b3d1; }
+.turbo-pill.is-ready { border-color: rgba(244,217,145,.4); background: rgba(244,217,145,.12); color: var(--gold); }
 .scanner-layout { display: grid; grid-template-columns: minmax(0, 1.45fr) minmax(245px, .75fr); align-items: stretch; gap: 15px; }
 .scanner-camera-card, .scanner-guide-card { border: 1px solid var(--line); border-radius: 20px; background: rgba(35,37,67,.82); }
 .scanner-camera-card { padding: 20px; }
-.camera-card-head { display: flex; justify-content: space-between; align-items: center; gap: 12px; margin-bottom: 14px; }
+.camera-card-head { display: flex; justify-content: space-between; align-items: center; gap: 12px; margin-bottom: 14px; flex-wrap: wrap; }
 .camera-card-head h2 { margin: 5px 0 0; font-size: 17px; }
 .camera-step { color: #aaa4c4; font-size: 9px; font-weight: 700; letter-spacing: 1.4px; }
+.camera-head-right { display: flex; align-items: center; gap: 10px; }
+.auto-toggle-pill { display: inline-flex; align-items: center; gap: 6px; padding: 5px 10px; border: 1px solid rgba(201,190,255,.2); border-radius: 999px; background: rgba(255,255,255,.04); color: #bbb7cf; font-size: 10px; font-weight: 700; cursor: pointer; transition: .15s ease; }
+.auto-toggle-pill.is-on { border-color: rgba(137,229,194,.45); background: rgba(137,229,194,.14); color: var(--mint); }
 .camera-status { display: inline-flex; align-items: center; gap: 6px; color: #9996b0; font-size: 10px; }
 .camera-status i { width: 7px; height: 7px; border-radius: 99px; background: #77748d; }
 .camera-status .status-live { background: #70e0bc; box-shadow: 0 0 10px rgba(112,224,188,.75); }
@@ -248,8 +254,12 @@ h2 { font-size: 23px; font-weight: 700; letter-spacing: -.65px; }
 .camera-placeholder-icon { width: 62px; height: 62px; display: grid; place-items: center; margin-bottom: 5px; border: 1px solid rgba(185,167,245,.2); border-radius: 20px; background: rgba(185,167,245,.09); color: #c8baff; }
 .camera-placeholder strong { color: #d6d2e7; font-size: 13px; }
 .camera-placeholder span { max-width: 230px; font-size: 10px; line-height: 1.5; }
-.scan-guide { position: absolute; top: 50%; left: 50%; width: 74%; aspect-ratio: 0.716; transform: translate(-50%,-50%); border: 1px solid rgba(232,224,255,.56); border-radius: 13px; box-shadow: 0 0 0 999px rgba(13,14,31,.19), 0 0 25px rgba(185,167,245,.12); pointer-events: none; }
+.scan-guide { position: absolute; top: 50%; left: 50%; width: 74%; aspect-ratio: 0.716; transform: translate(-50%,-50%); border: 1px solid rgba(232,224,255,.56); border-radius: 13px; box-shadow: 0 0 0 999px rgba(13,14,31,.19), 0 0 25px rgba(185,167,245,.12); pointer-events: none; transition: border-color .18s ease, box-shadow .18s ease; }
+.scan-guide.is-focusing { border-color: rgba(244,217,145,.85); box-shadow: 0 0 0 999px rgba(13,14,31,.24), 0 0 28px rgba(244,217,145,.32); }
+.scan-guide.is-locked { border-color: rgba(137,229,194,.95); box-shadow: 0 0 0 999px rgba(13,14,31,.26), 0 0 34px rgba(137,229,194,.45); }
 .scan-guide::after { content: ""; position: absolute; inset: 6px; border: 1px dashed rgba(214,207,255,.46); border-radius: 8px; }
+.scan-guide.is-focusing .guide-corner { border-color: var(--gold); }
+.scan-guide.is-locked .guide-corner { border-color: var(--mint); }
 .guide-corner { position: absolute; z-index: 2; width: 23px; height: 23px; border-color: #c9bbff; border-style: solid; }
 .corner-tl { top: -2px; left: -2px; border-width: 2px 0 0 2px; border-top-left-radius: 8px; }
 .corner-tr { top: -2px; right: -2px; border-width: 2px 2px 0 0; border-top-right-radius: 8px; }
@@ -341,6 +351,14 @@ h2 { font-size: 23px; font-weight: 700; letter-spacing: -.65px; }
 .alternatives-wrap { margin-top: 14px; }
 .alternatives-toggle { display: inline-flex; align-items: center; gap: 7px; padding: 8px 13px; border: 1px solid rgba(201,190,255,.16); border-radius: 10px; background: rgba(255,255,255,.03); color: #b8b3cf; font-size: 11px; font-weight: 700; cursor: pointer; transition: .15s ease; }
 .alternatives-toggle:hover { background: rgba(255,255,255,.07); color: #fff; }
+
+.lock-button { display: inline-flex; align-items: center; gap: 5px; min-height: 30px; padding: 0 10px; border: 1px solid rgba(255,180,193,.28); border-radius: 9px; background: rgba(255,180,193,.08); color: #ffd1d9; font-size: 11px; font-weight: 700; cursor: pointer; }
+.lock-button:hover { background: rgba(255,180,193,.18); }
+.auth-gate-screen { min-height: 100vh; display: grid; place-items: center; padding: 24px; }
+.auth-gate-card { width: min(410px, 100%); display: flex; flex-direction: column; gap: 13px; padding: 30px 26px; border: 1px solid rgba(201,190,255,.22); border-radius: 24px; background: linear-gradient(145deg, rgba(40,42,76,.95), rgba(26,28,53,.98)); box-shadow: 0 28px 80px rgba(4,5,20,.48); }
+.auth-gate-icon { width: 48px; height: 48px; display: grid; place-items: center; border-radius: 15px; background: rgba(185,167,245,.16); color: var(--lavender); }
+.auth-gate-card h1 { margin: 0; font-size: 26px; }
+.auth-gate-card p { margin: 0 0 4px; color: var(--muted); font-size: 13px; line-height: 1.55; }
 .dialog-loading, .dialog-error { grid-column: 1/-1; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 12px; min-height: 300px; color: #c3bed6; font-size: 13px; text-align: center; }
 .dialog-error p { max-width: 420px; color: #ffc1cb; line-height: 1.6; }
 .spin { animation: spin 1s linear infinite; }
@@ -422,6 +440,7 @@ h2 { font-size: 23px; font-weight: 700; letter-spacing: -.65px; }
   .candidate-card { padding: 8px; }
   .candidate-art { width: 48px; height: 65px; }
   .scanner-heading { display: flex; flex-direction: column; align-items: flex-start; gap: 12px; }
+  .scanner-badges-col { align-items: flex-start; }
   .scanner-layout { grid-template-columns: 1fr; gap: 11px; }
   .scanner-camera-card { padding: 14px 12px; }
   .camera-viewport-wrap { width: min(100%, 360px); height: min(63vh, 490px); min-height: 340px; }

@@ -89,7 +89,6 @@ function cropAndPrepareZone(
   for (let i = 0, p = 0; i < d.length; i += 4, p++) {
     let norm = ((lums[p] - minL) / span) * 255;
     if (invert) norm = 255 - norm;
-    // S-curve contrast boost keeping anti-aliasing intact for Tesseract LSTM
     const v = Math.max(0, Math.min(255, Math.round((norm - 128) * 1.45 + 128)));
     d[i] = v;
     d[i + 1] = v;
@@ -105,15 +104,32 @@ export async function recognizeCardImage(
   onProgress?: (progress: OCRProgress) => void,
 ): Promise<OCRResult> {
   if (onProgress) progressListeners.add(onProgress);
+  const [{ PSM }, worker] = await Promise.all([import("tesseract.js"), getWorker()]);
   try {
-    const worker = await getWorker();
     const headerStageCanvas = cropAndPrepareZone(image, 0.18, 0.025, 0.56, 0.085, 140);
     const headerBasicCanvas = cropAndPrepareZone(image, 0.04, 0.025, 0.68, 0.085, 140);
     const footerCanvas = cropAndPrepareZone(image, 0.14, 0.91, 0.26, 0.065, 120);
 
+    // Passo 1: Cabeçalho em linha única (PSM 7 evita misturar "Evolui de..." com o nome)
+    await worker.setParameters({
+      tessedit_pageseg_mode: PSM.SINGLE_LINE,
+      tessedit_char_whitelist: "",
+    });
     const headerStageRes = await worker.recognize(headerStageCanvas);
     const headerBasicRes = await worker.recognize(headerBasicCanvas);
+
+    // Passo 2: Rodapé restrito a dígitos e "/" para ler 054/086 com muito mais precisão
+    await worker.setParameters({
+      tessedit_pageseg_mode: PSM.SINGLE_LINE,
+      tessedit_char_whitelist: "0123456789/|",
+    });
     const footerRes = await worker.recognize(footerCanvas);
+
+    // Passo 3: Leitura completa padrão (fallback de ataques / texto completo)
+    await worker.setParameters({
+      tessedit_pageseg_mode: PSM.AUTO,
+      tessedit_char_whitelist: "",
+    });
     const fullRes = await worker.recognize(image);
 
     const stageText = (headerStageRes.data.text ?? "").trim();
@@ -129,6 +145,14 @@ export async function recognizeCardImage(
       confidence: Math.max(fullRes.data.confidence ?? 0, headerStageRes.data.confidence ?? 0, headerBasicRes.data.confidence ?? 0),
     };
   } finally {
+    await import("tesseract.js")
+      .then(({ PSM }) =>
+        worker.setParameters({
+          tessedit_pageseg_mode: PSM.AUTO,
+          tessedit_char_whitelist: "",
+        }),
+      )
+      .catch(() => undefined);
     if (onProgress) progressListeners.delete(onProgress);
   }
 }

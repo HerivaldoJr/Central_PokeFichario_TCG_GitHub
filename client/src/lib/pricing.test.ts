@@ -4,7 +4,8 @@ import type { CardCandidate, CardDetail, FxRates } from "./card-types";
 import { exportCollectionCsv } from "./collection";
 import { priceFor, suggestedSalePrice } from "./pricing";
 import { parseQueryInput, scoreCandidate } from "./tcg";
-import { selectPrimaryMatches } from "./vision";
+import { compareMultiArt, selectPrimaryMatches, type MultiArtFingerprint, type RefArtFingerprint } from "./vision";
+import { packNibbleVector, quantizeVectorFromRgba, unpackNibbleVector } from "./vision-math";
 
 const rates: FxRates = {
   EURBRL: { bid: 6, timestamp: "2026-12-27T10:00:00Z" },
@@ -127,5 +128,40 @@ describe("selectPrimaryMatches", () => {
     expect(res.isExact).toBe(false);
     expect(res.primary).toHaveLength(2);
     expect(res.alternatives).toHaveLength(0);
+  });
+
+  it("scores multi-crop match using tight/wide/full-art windows", () => {
+    const zeros = new Int8Array(288);
+    const matching = new Int8Array(288).fill(3);
+    const captured: MultiArtFingerprint = {
+      std: zeros,
+      tight: matching,
+      wide: zeros,
+      full: zeros,
+    };
+    const ref: RefArtFingerprint = {
+      std: matching,
+      full: zeros,
+    };
+    expect(compareMultiArt(captured, ref)).toBe(100);
+  });
+
+  it("packs and unpacks 288-dim perceptual vectors into 144 bytes losslessly", () => {
+    const vec = new Int8Array(288);
+    for (let i = 0; i < 288; i++) vec[i] = (i % 16) - 8;
+    const packed = packNibbleVector(vec);
+    expect(packed.length).toBe(144);
+    const unpacked = unpackNibbleVector(packed, 0);
+    expect(Array.from(unpacked)).toEqual(Array.from(vec));
+
+    const rgba = new Uint8ClampedArray(96 * 64 * 4);
+    for (let i = 0; i < rgba.length; i += 4) {
+      rgba[i] = (i * 7) % 240;
+      rgba[i + 1] = (i * 3) % 220;
+      rgba[i + 2] = (i * 11) % 230;
+      rgba[i + 3] = 255;
+    }
+    const q = quantizeVectorFromRgba(rgba, 96, 64);
+    expect(q.length).toBe(288);
   });
 });

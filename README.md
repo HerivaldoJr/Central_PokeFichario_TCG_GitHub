@@ -1,22 +1,23 @@
 # PokéFichário Pro (`Central_PokeFichario_TCG`)
 
-Fichário Multi-TCG, Explorador de Coleções Oficiais e Scanner Visual Local (100% privado no navegador, sem conta ou banco externo obrigatório).
+Fichário Multi-TCG, Explorador de Coleções Oficiais e Scanner Visual Local com **Auto-Captura** (100% privado no navegador, sem conta ou banco externo obrigatório).
 
-## Correções e melhorias sobre o protótipo `PokeFichario.zip`
+## Correções e recursos implementados
 
-1. **Bug crítico PT-BR corrigido (`tcg.ts`)**: O protótipo original consultava `/v2/pt-br/cards` na API TCGdex (que retorna `404 Not Found`), exibindo falso aviso de queda. Agora consulta `/v2/pt/cards` (português oficial do Brasil na TCGdex) em paralelo com `/v2/en/cards` e converte sets promo (`SWSH001`, `SVP`, `MEP`, etc.).
-2. **Scanner OCR multi-zona + Fingerprint Visual (`ocr.ts` + `vision.ts`)**:
-   - Recorta separadamente o cabeçalho (nome, removendo `ESTÁGIO 1` / `BÁSICO` / `PS 110`) e o rodapé (`054/086`).
-   - Gera uma assinatura perceptual da ilustração (YCbCr com média aparada 75% anti-reflexo) e ranqueia automaticamente os candidatos reais do catálogo com selo `Nº + Total batem` e `% arte`.
-3. **Motor Multi-TCG (`Search.tsx`)**: Busca unificada para **Pokémon**, **One Piece** (`optcgapi.com`), **Magic** (`api.scryfall.com`) e **Disney Lorcana** (`api.lorcast.com`).
-4. **Explorador de Expansões (`/colecoes` — `Sets.tsx`)**: Navegação direta pelos sets oficiais da TCGdex em PT-BR + EN com filtro por nome/sigla.
-5. **Dual-Market Pricing + Estantes (`pricing.ts` + `Home.tsx`)**:
-   - Seletor global **Cardmarket (€)** vs **TCGplayer (US$)** convertido em tempo real via **AwesomeAPI (`EUR/USD/JPY → BRL`)** com fallback offline.
-   - Indicador de tendência **7d vs 30d** e sugestão de preço de venda arredondada em R$ 0,50.
-   - 3 estantes no fichário (`Meu Fichário`, `Wishlist`, `Venda / Troca`), condição (`NM`, `M`, `LP`, `MP`, `HP`, `DMG`, `Graduada`) e exportação **CSV (Excel PT-BR)** + **Backup JSON** compatível com o esquema `pokefichario.collection.v1`.
-6. **Zero dependências mortas**: Removidos arquivos legados de MySQL, S3, Manus debug collector e Express; inicialização instantânea na porta `127.0.0.1:5179`.
+1. **Catálogo TCGdex PT-BR corrigido (`tcg.ts`)**: Consulta `/v2/pt/cards` (em vez da rota 404 `/pt-br/`) em paralelo com `/v2/en/cards`, remove `localId=eq:` quebrado na v2, rastreia sets com tradução (`ptSetIds`) e converte promos (`SWSH001`, `SVP`, `MEP`, etc.).
+2. **Scanner Auto-Captura + OCR & Visão 4-Zonas (`ocr.ts` + `vision.ts` + `Scanner.tsx`)**:
+   - **Auto-Captura ON:** analisa nitidez, contraste e estabilidade em tempo real para capturar e identificar automaticamente sem apertar botão.
+   - Recorta margens uniformes (`trimCardMargins`), lê título em linha única (`PSM.SINGLE_LINE`) e rodapé restrito a dígitos (`0123456789/|`).
+   - Gera **4 assinaturas visuais YCbCr** (`std`, `tight`, `wide`, `full` para Full-Art) com compensação de iluminação e rejeição de reflexo branco (`> 248`), isolando automaticamente o match vencedor (`selectPrimaryMatches`) com botão de expansão para o restante.
+3. **Motor Multi-TCG & Expansões (`Search.tsx` + `Sets.tsx`)**: Busca unificada para **Pokémon** (TCGdex), **One Piece** (`optcgapi.com`), **Magic** (`api.scryfall.com`) e **Disney Lorcana** (`api.lorcast.com`), além do navegador oficial `/colecoes`.
+4. **Dual-Market Pricing + Estantes (`pricing.ts` + `Home.tsx`)**:
+   - Seletor **Cardmarket (€)** vs **TCGplayer (US$)** convertido via **AwesomeAPI (`EUR/USD/JPY → BRL`)** com fallback offline, tendência `7d vs 30d` e sugestão de venda/troca com arredondamento de `R$ 0,50`.
+   - 3 estantes (`Meu Fichário`, `Wishlist`, `Venda / Troca` com preço pedido editável), condição (`NM`..`Graduada`), **Copiar lista**, **CSV (Excel PT-BR)** e **Backup JSON** (`schemaVersion: 1`).
+5. **Acesso Móvel, GitHub Pages & Autenticação Opcional (`AuthGate.tsx`)**:
+   - Build relativo (`base: "./"`), roteamento `#/hash` automático em `*.github.io` e workflow `.github/workflows/deploy-pages.yml`.
+   - Trava opcional via Secrets do GitHub (`VITE_ACCESS_HASH` SHA-256 ou `VITE_SUPABASE_URL` + `VITE_SUPABASE_ANON_KEY`). Consulte [`SUBIR_PARA_GITHUB.md`](./SUBIR_PARA_GITHUB.md), [`GUIA_SENHA_GITHUB.md`](./GUIA_SENHA_GITHUB.md) e [`DIARIO_DE_BORDO.md`](./DIARIO_DE_BORDO.md).
 
-## Como rodar (PC e Celular no Wi-Fi)
+## Como rodar localmente (PC e Wi-Fi)
 
 - Clique duas vezes em `ABRIR_POKEFICHARIO.bat`, **ou** no terminal:
   ```bash
@@ -25,12 +26,7 @@ Fichário Multi-TCG, Explorador de Coleções Oficiais e Scanner Visual Local (1
   npm run dev
   ```
 - No computador: `http://127.0.0.1:5179`
-- No celular (mesmo Wi-Fi / rede local): abra `http://<IP-DO-PC>:5179` exibido no terminal (ex.: `http://192.168.1.22:5179`).
-  - **Dica do Scanner no celular:** em conexões `http://`, o botão **Enviar foto** abre a câmera nativa do celular diretamente para escanear cartas sem precisar de certificado HTTPS.
-  - **Se o celular não carregar (Firewall do Windows / Rede Pública):** execute uma vez no PowerShell (como Administrador):
-    ```powershell
-    New-NetFirewallRule -DisplayName "PokeFichario_5179" -Direction Inbound -Protocol TCP -LocalPort 5179 -Action Allow -Profile Any
-    ```
+- No celular (mesmo Wi-Fi): abra `http://<IP-DO-PC>:5179` (caso o Firewall bloqueie na rede Pública, rode `LIBERAR_REDE_CELULAR.bat` como Administrador).
 
 ## Verificação técnica
 

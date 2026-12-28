@@ -1,8 +1,9 @@
-import { Album, Camera, Layers, Search, ShieldCheck, Sparkles } from "lucide-react";
+import { Album, Camera, Layers, Lock, Search, ShieldCheck, Sparkles } from "lucide-react";
 import { Link, useLocation } from "wouter";
 import type { ReactNode } from "react";
 import { useCollection } from "../contexts/CollectionContext";
 import type { MarketPreference } from "../lib/card-types";
+import { HAS_AUTH_GATE, lockSession } from "./AuthGate";
 
 const links = [
   { href: "/", label: "Meu fichário", icon: Album },
@@ -42,6 +43,11 @@ export default function AppShell({ children }: { children: ReactNode }) {
             </select>
           </label>
           <span className="local-save"><ShieldCheck size={15} /> Local 100% privado</span>
+          {HAS_AUTH_GATE && (
+            <button type="button" className="lock-button" onClick={lockSession} title="Bloquear acesso">
+              <Lock size={14} /> Bloquear
+            </button>
+          )}
         </div>
       </header>
 
