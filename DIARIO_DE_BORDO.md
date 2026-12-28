@@ -50,4 +50,34 @@
 - `npm run check` (`tsc --noEmit`): `0` erros.
 - `npm test` (`vitest run`): **`11/11` testes aprovados** (incluindo round-trip lossless `packNibbleVector`/`unpackNibbleVector` em `pricing.test.ts`).
 - `npm run build` (`vite build`): **`2.83s`**, copiando `dist/data/*.gz`, `dist/manifest.webmanifest` e `dist/sw.js`.
-- **Playwright E2E (`verify_pokefichario.py`, porta `5182`):** `Modo Turbo: 22.208 cartas (Em cache)` -> reconhecimento instantâneo de **Skuntank `054/086`** em **`0.13s`** (`[Modo Turbo Instantâneo (22208 cartas em IndexedDB) — match visual direto sem OCR prévio]`, `100% arte`, `0` ruídos) + recarga de `/scanner` mostrando `Modo Turbo: 22.208 cartas (Offline OK)` e **`console_errors=0, page_errors=0`**.
+---
+
+## [28/12/2026 — Fase 3] — Calibração Industrial c/ 12 Fotos Reais de Celular, Cartas Foil/Promo & Treinador (`12/12 EXACT`)
+
+### 1. Causas Raízes Corrigidas a partir das 12 Fotos Reais de Celular
+- **Enquadramento real em mão/joelho/margem cortada:** fotos reais de celular trazem `10%–25%` de fundo (mão, perna, outras cartas empilhadas ou borda esquerda cortada como na `Silvally`), o que deslocava a janela fixa `(0.09, 0.16, 0.82, 0.36)`. Criada a **Pirâmide Determinística Multi-Pose (`buildCardPoseWindows` + `samplePoseFromWorkRgba`)** avaliando `~60` poses da carta em um único buffer RGBA em memória (`< 50 ms`).
+- **Brilho Holográfico Arco-Íris (`Silvally 070/084`, `Slowpoke MEP 086`) & Falsos Positivos Lisos:** `compareFingerprints` agora combina correlação estrutural de cosseno + modo anti-foil separando Luma (`82%`) de Chroma (`45%`), além de despriorizar cartas digitais exclusivas do app *Pokémon TCG Pocket* (`/tcgp/`).
+- **1.493 Artes Promo/Recentes Recuperadas via TCGplayer CDN (`build_visual_index.py` + `tcg.ts`):** cartas cujo campo `image` vinha vazio no TCGdex (como **`Slowpoke MEP 086`** `mep-086`) agora recuperam automaticamente a arte oficial via `thirdParty.tcgplayer` (`706130`), elevando o índice visual para **`23.372` cartas com arte** (`pokemon-art-index.bin.gz` `5.404,7 KB` + `pokemon-art-meta.json.gz` `283,3 KB`, `IDB_KEY = pokemon_v2`) + `210` metadados extras (`100%` do catálogo buscável localmente offline via `searchLocalCatalog`).
+- **Layout Treinador/Apoiador (`Philippe 079/086`) & Códigos Impressos (`CRI`, `PBL`, `MEP`):** `ocr.ts` agora lê a segunda faixa de cabeçalho dos Treinadores, filtra ruídos curtos (`"a rl ER)"`), extrai códigos de set (`CRI → me04`, `PBL → me05`, `MEP → mep`) e números promo sem barra (`086`), e `tcg.ts` evita `404` em `/pt/cards/` quando a carta é `en`-only.
+- **Service Worker (`sw.js` `v3`):** estratégia *network-first* no HTML principal para atualizar imediatamente deploys novos no celular sem prender bundle antigo em cache.
+
+### 2. Bateria de Validação Real (`12/12` Fotos de Celular + Suíte Completa)
+- `npm run check` (`tsc --noEmit`): `0` erros.
+- `npm test` (`vitest run`): **`13/13` testes unitários aprovados**.
+- **Playwright Chromium Real nas 12 Fotos Físicas Enviadas:** **`12/12 PASSED (12/12 EXACT)`** (`Remoraid 016/086`, `Poltchageist 005/084`, `Delibird 018/086`, `Emolga 030/086`, `Beldum 059/086`, `Slowpoke MEP 086`, `Goomy 066/086`, `Silvally 070/084` foil, `Skuntank 054/086`, `Deoxys 031/086`, `Philippe 079/086` Treinador e `Octillery 017/086`), todas isoladas com preço em R$ e **`console_errors=0, page_errors=0`**.
+
+---
+
+## [28/12/2026 — Fase 4] — Modo Álbum de Figurinhas Pokémon & Guia de Pasta Física `3×3` (9 Bolsos)
+
+### 1. Recursos Criados (`album.ts`, `Sets.tsx`, `Home.tsx`, `index.css`)
+- **Meus Álbuns em Andamento (`/colecoes`):** destaca automaticamente no topo todas as coleções que já possuem pelo menos 1 figurinha salva (incluindo expansões oficiais PT-BR e Promos `MEP`/`SVP`), com barra de progresso ao vivo (`X/Y coladas`, `Faltam Z` e `%`).
+- **Álbum Ilustrado (Colada × Espaço Faltando):**
+  - Cartas já salvas pelo Scanner ou busca aparecem **100% coloridas** com borda iluminada e selo **`✓ Colada` (`1x`, `2x`...)**;
+  - Cartas ainda faltantes aparecem na posição exata (`#001/086`..`#086/086` + secretas `>086`) como **marca-d'água P&B translúcida (`Falta`)**, com botão rápido **`+ Colar`** de 1 clique que acende a carta em cores imediatamente.
+- **Guia de Pasta Física `3×3` (`Folhas 3×3 — 9 Bolsos`):** organiza a coleção em folhas reais de 9 bolsos (`Folha 1: #001 – #009`, `Folha 2: #010 – #018`...) e informa em cada carta **`Pág. X · Bolso Y`** (ex.: `#054` → `Pág. 6 · Bolso 9`).
+- **Filtros & Utilitários:** abas `Álbum Completo`, `✨ Já tenho`, `🔍 Faltam`, `⭐ Secretas`, botão **`Copiar faltantes`** (checklist pronto para troca/loja), link direto da coleção em cada carta do `Meu Fichário` (`/colecoes?set=me04`), fallback automático de logos `PT → EN → Código` (`SetLogo`) e funcionamento offline via índice local.
+
+### 2. Validação
+- `tsc --noEmit`: `0` erros | `vitest run`: **`15/15` testes aprovados** | `vite build` verde.
+- Playwright E2E Desktop (`1280×900`) + Mobile (`390×844`): escanear cartas reais → abrir álbum → `+ Colar` com 1 toque → filtros `Já tenho`/`Faltam` → `Folhas 3×3` (`14` folhas na *Caos Ascendente*) com **`console_errors=0, page_errors=0`**.

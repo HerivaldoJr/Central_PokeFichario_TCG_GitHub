@@ -122,20 +122,161 @@ export function mseToVisualScore(mse: number): number {
   return Math.max(0, Math.min(100, Math.round(100 * Math.exp(-mse / 4.2))));
 }
 
+export interface CardPoseWindow {
+  artBox: [number, number, number, number];
+  cardBox: [number, number, number, number];
+}
+
 /**
- * Compara duas assinaturas usando média aparada dos 75% melhores blocos (ignora reflexos localizados).
- * Retorna score de 0 a 100 (% de similaridade visual).
+ * Gera pirâmide determinística de poses da carta física na foto (cobrindo close-up, mão à esquerda/direita,
+ * foto no joelho/mesa, margem cortada e cartas de Treinador).
+ */
+export function buildCardPoseWindows(imgW: number, imgH: number): CardPoseWindow[] {
+  const aspect = imgW > 0 && imgH > 0 ? imgW / imgH : 0.75;
+  const cardRatio = 0.722 / aspect;
+  const raw: CardPoseWindow[] = [
+    { artBox: [0.09, 0.16, 0.82, 0.36], cardBox: [0, 0, 1, 1] },
+  ];
+
+  const cws = [0.94, 0.86, 0.78];
+  const ys = [-0.03, 0.01, 0.06, 0.12, 0.18, 0.23];
+
+  for (const cw of cws) {
+    const ch = Math.min(1.02, cw / cardRatio);
+    const remX = Math.max(0, 1 - cw);
+    const xSet = new Set<number>([
+      -0.03,
+      0,
+      Number((remX * 0.3).toFixed(3)),
+      Number((remX * 0.5).toFixed(3)),
+      Number((remX * 0.7).toFixed(3)),
+      Number(remX.toFixed(3)),
+      Number((remX + 0.02).toFixed(3)),
+    ]);
+    const xs = [...xSet].sort((a, b) => a - b);
+
+    for (const cx of xs) {
+      for (const cy of ys) {
+        const rx = cx + 0.09 * cw;
+        const ry = cy + 0.16 * ch;
+        const rw = 0.82 * cw;
+        const rh = 0.36 * ch;
+        if (rx >= 0.01 && ry >= 0.03 && rx + rw <= 0.99 && ry + rh <= 0.88) {
+          const cbx = Math.max(0, Math.min(0.45, cx));
+          const cby = Math.max(0, Math.min(0.45, cy));
+          const cbw = Math.min(1 - cbx, cw);
+          const cbh = Math.min(1 - cby, ch);
+          raw.push({
+            artBox: [rx, ry, rw, rh],
+            cardBox: [cbx, cby, cbw, cbh],
+          });
+        }
+      }
+    }
+  }
+
+  const uniq: CardPoseWindow[] = [];
+  for (const cand of raw) {
+    const [ax, ay, aw, ah] = cand.artBox;
+    let dup = false;
+    for (const u of uniq) {
+      const dist =
+        Math.abs(ax - u.artBox[0]) +
+        Math.abs(ay - u.artBox[1]) +
+        Math.abs(aw - u.artBox[2]) +
+        Math.abs(ah - u.artBox[3]);
+      if (dist <= 0.044) {
+        dup = true;
+        break;
+      }
+    }
+    if (!dup) uniq.push(cand);
+  }
+  return uniq;
+}
+
+/**
+ * Compara duas assinaturas combinando:
+ * 1) Média aparada (80% padrão + modo anti-foil arco-íris com 82% Luma / 45% Chroma)
+ * 2) Correlação estrutural de cosseno (elimina falsos positivos de cartas lisas/energias)
  */
 export function compareFingerprints(a: Int8Array, b: Int8Array): number {
-  if (a.length !== b.length || a.length === 0) return 0;
-  const diffs = new Float64Array(a.length);
-  for (let i = 0; i < a.length; i++) {
-    const d = a[i] - b[i];
-    diffs[i] = d * d;
+  const n = a.length;
+  if (n !== b.length || n === 0) return 0;
+
+  if (n !== VECTOR_DIM) {
+    const diffs = new Float64Array(n);
+    for (let i = 0; i < n; i++) {
+      const d = a[i] - b[i];
+      diffs[i] = d * d;
+    }
+    diffs.sort();
+    const keep = Math.max(1, Math.floor(n * 0.75));
+    let sum = 0;
+    for (let i = 0; i < keep; i++) sum += diffs[i];
+    return mseToVisualScore(sum / keep);
   }
-  diffs.sort();
-  const keep = Math.max(1, Math.floor(diffs.length * 0.75));
-  let sum = 0;
-  for (let i = 0; i < keep; i++) sum += diffs[i];
-  return mseToVisualScore(sum / keep);
+
+  const diffsAll = new Float64Array(288);
+  const diffsLuma = new Float64Array(192);
+  const diffsChroma = new Float64Array(96);
+
+  let dotAll = 0;
+  let normA = 0;
+  let normB = 0;
+  let dotLum = 0;
+  let normAL = 0;
+  let normBL = 0;
+
+  for (let i = 0; i < 192; i++) {
+    const av = a[i];
+    const bv = b[i];
+    const d = av - bv;
+    const sq = d * d;
+    diffsAll[i] = sq;
+    diffsLuma[i] = sq;
+    const p = av * bv;
+    const aa = av * av;
+    const bb = bv * bv;
+    dotAll += p;
+    normA += aa;
+    normB += bb;
+    dotLum += p;
+    normAL += aa;
+    normBL += bb;
+  }
+
+  for (let i = 192; i < 288; i++) {
+    const av = a[i];
+    const bv = b[i];
+    const d = av - bv;
+    const sq = d * d;
+    diffsAll[i] = sq;
+    diffsChroma[i - 192] = sq;
+    dotAll += av * bv;
+    normA += av * av;
+    normB += bv * bv;
+  }
+
+  const cosAll = normA > 0 && normB > 0 ? dotAll / Math.sqrt(normA * normB) : normA === normB ? 1 : 0;
+  const cosLum = normAL > 0 && normBL > 0 ? dotLum / Math.sqrt(normAL * normBL) : normAL === normBL ? 1 : 0;
+
+  diffsAll.sort();
+  let sumStd = 0;
+  for (let i = 0; i < 230; i++) sumStd += diffsAll[i];
+  const mseStd = sumStd / 230;
+  const multStd = Math.max(0.2, Math.min(1.06, 0.55 + 0.55 * cosAll));
+  const scStd = 100 * Math.exp(-mseStd / 4.8) * multStd;
+
+  diffsLuma.sort();
+  diffsChroma.sort();
+  let sumL = 0;
+  for (let i = 0; i < 157; i++) sumL += diffsLuma[i];
+  let sumC = 0;
+  for (let i = 0; i < 43; i++) sumC += diffsChroma[i];
+  const mseFoil = (sumL / 157) * 0.82 + (sumC / 43) * 0.18;
+  const multFoil = Math.max(0.2, Math.min(1.06, 0.50 + 0.60 * cosLum));
+  const scFoil = 98 * Math.exp(-mseFoil / 4.6) * multFoil;
+
+  return Math.max(0, Math.min(100, Math.round(Math.max(scStd, scFoil))));
 }

@@ -138,6 +138,7 @@ def fetch_all_catalog(session: requests.Session) -> list[dict[str, Any]]:
                 set_results[(lang, data.get("id", ""))] = data
 
     # Processa EN primeiro, depois sobrescreve com PT-BR para manter nomes/sets em português quando houver
+    no_img_cards: dict[str, dict[str, Any]] = {}
     for lang in ("en", "pt"):
         for (l_key, sid), sdata in set_results.items():
             if l_key != lang:
@@ -146,23 +147,88 @@ def fetch_all_catalog(session: requests.Session) -> list[dict[str, Any]]:
             set_name = sdata.get("name") or sid.upper()
             for c in sdata.get("cards") or []:
                 cid = c.get("id")
-                img = c.get("image")
-                if not cid or not img:
+                if not cid:
                     continue
-                prev = merged.get(cid)
-                merged[cid] = {
+                img = c.get("image")
+                prev = merged.get(cid) or no_img_cards.get(cid)
+                entry = {
                     "id": cid,
                     "localId": c.get("localId") or (prev or {}).get("localId") or "",
                     "name": c.get("name") or (prev or {}).get("name") or cid,
-                    "setName": set_name,
+                    "setName": set_name if (lang == "pt" or not prev) else (prev.get("setName") or set_name),
                     "official": official or (prev or {}).get("official") or 0,
-                    "image": img,
-                    "lang": lang if lang == "pt" else (prev or {}).get("lang", "en"),
+                    "image": img or (prev or {}).get("image") or "",
+                    "lang": "pt" if (lang == "pt" or (prev or {}).get("lang") == "pt") else "en",
                 }
+                if entry["image"]:
+                    merged[cid] = entry
+                    no_img_cards.pop(cid, None)
+                else:
+                    no_img_cards[cid] = entry
+
+    # Fallback TCGplayer CDN para promos/cartas sem campo image na listagem do TCGdex (ex.: Slowpoke mep-086)
+    fb_cache_path = CACHE_DIR / "tcgplayer_fallback_imgs.json"
+    fb_cache: dict[str, str] = {}
+    if fb_cache_path.exists():
+        try:
+            fb_cache = json.loads(fb_cache_path.read_text(encoding="utf-8"))
+        except Exception:
+            fb_cache = {}
+
+    to_probe = [cid for cid in no_img_cards if cid not in fb_cache]
+    if to_probe:
+        print(f"    -> Buscando imagem complementar (TCGplayer CDN) para {len(to_probe)} cartas sem arte no TCGdex...")
+
+        def probe_card(cid: str) -> tuple[str, str]:
+            for probe_lang in ("en", "pt"):
+                try:
+                    r = session.get(f"{TCGDEX_API}/{probe_lang}/cards/{cid}", timeout=12)
+                    if r.status_code != 200:
+                        continue
+                    d = r.json()
+                    if d.get("image"):
+                        return cid, str(d["image"])
+                    pid = None
+                    for vd in d.get("variants_detailed") or []:
+                        tp = (vd.get("thirdParty") or {}).get("tcgplayer")
+                        if tp:
+                            pid = tp
+                            break
+                    if not pid:
+                        tcgp = (d.get("pricing") or {}).get("tcgplayer") or {}
+                        for k, v in tcgp.items():
+                            if isinstance(v, dict) and v.get("productId"):
+                                pid = v["productId"]
+                                break
+                    if pid:
+                        return cid, f"https://tcgplayer-cdn.tcgplayer.com/product/{pid}_in_1000x1000.jpg"
+                except Exception:
+                    pass
+            return cid, ""
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=32) as ex:
+            for cid, url in ex.map(probe_card, to_probe):
+                fb_cache[cid] = url
+        CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        fb_cache_path.write_text(json.dumps(fb_cache, ensure_ascii=False), encoding="utf-8")
+
+    recovered = 0
+    still_no_img: list[dict[str, Any]] = []
+    for cid, entry in list(no_img_cards.items()):
+        fb_url = fb_cache.get(cid, "")
+        if fb_url:
+            entry["image"] = fb_url
+            merged[cid] = entry
+            recovered += 1
+        else:
+            still_no_img.append(entry)
 
     cards = list(merged.values())
-    print(f"    -> {len(cards)} cartas únicas com arte encontradas no catálogo.")
-    return cards
+    print(
+        f"    -> {len(cards)} cartas com arte ({recovered} recuperadas via TCGplayer CDN) + "
+        f"{len(still_no_img)} apenas metadados."
+    )
+    return cards, still_no_img
 
 
 def load_cache() -> dict[str, dict[str, Any]]:
@@ -185,9 +251,14 @@ def load_cache() -> dict[str, dict[str, Any]]:
 
 def process_card(session: requests.Session, card: dict[str, Any]) -> Optional[tuple[str, bytes, bytes]]:
     base_img = card["image"].rstrip("/")
-    candidates = [f"{base_img}/low.webp"]
-    if card["lang"] == "pt" and "/pt/" in base_img:
-        candidates.append(f"{base_img.replace('/pt/', '/en/')}/low.webp")
+    if "tcgplayer-cdn.tcgplayer.com/product/" in base_img:
+        candidates = [base_img.replace("_in_1000x1000.jpg", "_200w.jpg"), base_img]
+    elif base_img.endswith((".jpg", ".jpeg", ".png", ".webp")):
+        candidates = [base_img]
+    else:
+        candidates = [f"{base_img}/low.webp"]
+        if card["lang"] == "pt" and "/pt/" in base_img:
+            candidates.append(f"{base_img.replace('/pt/', '/en/')}/low.webp")
 
     for url in candidates:
         for _ in range(2):
@@ -215,7 +286,7 @@ def main():
     CACHE_DIR.mkdir(parents=True, exist_ok=True)
 
     session = make_session(max(48, args.workers + 8))
-    cards = fetch_all_catalog(session)
+    cards, text_only_cards = fetch_all_catalog(session)
     if args.limit > 0:
         cards = cards[: args.limit]
 
@@ -273,8 +344,16 @@ def main():
     with gzip.open(bin_path, "wb", compresslevel=9) as gf:
         gf.write(bin_buf)
 
+    extra_items = [
+        [c["id"], c["localId"], c["name"], c["setName"], c["official"], "", c["lang"]]
+        for c in text_only_cards
+    ]
+    for c in cards:
+        if c["id"] not in cache:
+            extra_items.append([c["id"], c["localId"], c["name"], c["setName"], c["official"], c["image"], c["lang"]])
+
     meta_payload = json.dumps(
-        {"version": VERSION, "count": len(indexed_cards), "items": meta_items},
+        {"version": 2, "count": len(indexed_cards), "items": meta_items, "extra": extra_items},
         ensure_ascii=False,
         separators=(",", ":"),
     ).encode("utf-8")

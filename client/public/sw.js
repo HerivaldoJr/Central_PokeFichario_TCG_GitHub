@@ -1,4 +1,4 @@
-const CACHE_NAME = "pokefichario-pro-v2";
+const CACHE_NAME = "pokefichario-pro-v3";
 const SHELL_ASSETS = [
   "./",
   "./index.html",
@@ -26,19 +26,38 @@ self.addEventListener("fetch", (event) => {
   if (req.method !== "GET") return;
   const url = new URL(req.url);
   if (url.origin !== self.location.origin) return;
+  if (url.pathname.endsWith(".bin.gz") || url.pathname.endsWith(".json.gz")) return;
 
-  // Navegação e assets estáticos do app ficam no cache offline com atualização em segundo plano
-  event.respondWith(
-    caches.match(req).then((cached) => {
-      const networkFetch = fetch(req)
+  const isHtmlNav =
+    req.mode === "navigate" || url.pathname.endsWith("/") || url.pathname.endsWith(".html");
+
+  if (isHtmlNav) {
+    // Network-first no HTML principal para puxar deploy novo na hora no celular, com fallback offline
+    event.respondWith(
+      fetch(req)
         .then((res) => {
-          if (res.ok && !url.pathname.endsWith(".bin.gz")) {
+          if (res.ok) {
             const clone = res.clone();
             void caches.open(CACHE_NAME).then((c) => c.put(req, clone));
           }
           return res;
         })
-        .catch(() => cached || caches.match("./index.html"));
+        .catch(() => caches.match(req).then((c) => c || caches.match("./index.html"))),
+    );
+    return;
+  }
+
+  event.respondWith(
+    caches.match(req).then((cached) => {
+      const networkFetch = fetch(req)
+        .then((res) => {
+          if (res.ok) {
+            const clone = res.clone();
+            void caches.open(CACHE_NAME).then((c) => c.put(req, clone));
+          }
+          return res;
+        })
+        .catch(() => cached);
       return cached || networkFetch;
     }),
   );

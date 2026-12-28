@@ -14,7 +14,37 @@ export interface OCRClues {
   name: string;
   collectorNumber: string;
   collectorTotal: string;
+  setCode?: string;
 }
+
+const PRINTED_SET_CODES: Record<string, string> = {
+  cri: "me04",
+  pbl: "me05",
+  por: "me03",
+  eqp: "me03",
+  pfl: "me02",
+  ffg: "me02",
+  asc: "me02.5",
+  hex: "me02.5",
+  meg: "me01",
+  mep: "mep",
+  drn: "me06",
+  svp: "svp",
+  swsh: "swshp",
+  swshp: "swshp",
+  pre: "sv08.5",
+  ssp: "sv08",
+  scr: "sv07",
+  sfa: "sv06.5",
+  twm: "sv06",
+  tef: "sv05",
+  paf: "sv04.5",
+  par: "sv04",
+  mew: "sv03.5",
+  obf: "sv03",
+  pal: "sv02",
+  svi: "sv01",
+};
 
 type TesseractApi = typeof import("tesseract.js");
 type OCRWorker = Awaited<ReturnType<TesseractApi["createWorker"]>>;
@@ -106,24 +136,29 @@ export async function recognizeCardImage(
   if (onProgress) progressListeners.add(onProgress);
   const [{ PSM }, worker] = await Promise.all([import("tesseract.js"), getWorker()]);
   try {
-    const headerStageCanvas = cropAndPrepareZone(image, 0.18, 0.025, 0.56, 0.085, 140);
+    const headerStageCanvas = cropAndPrepareZone(image, 0.17, 0.025, 0.57, 0.085, 140);
     const headerBasicCanvas = cropAndPrepareZone(image, 0.04, 0.025, 0.68, 0.085, 140);
-    const footerCanvas = cropAndPrepareZone(image, 0.14, 0.91, 0.26, 0.065, 120);
+    // Cartas de Treinador/Apoiador trazem o nome na segunda faixa (abaixo de "Apoiador / TREINADOR")
+    const headerTrainerCanvas = cropAndPrepareZone(image, 0.04, 0.085, 0.66, 0.095, 140);
+    const footerCanvas = cropAndPrepareZone(image, 0.04, 0.885, 0.44, 0.095, 130);
+    const footerHighCanvas = cropAndPrepareZone(image, 0.04, 0.80, 0.46, 0.11, 130);
 
-    // Passo 1: Cabeçalho em linha única (PSM 7 evita misturar "Evolui de..." com o nome)
+    // Passo 1: Cabeçalhos em linha única (Básico, Estágio e Treinador)
     await worker.setParameters({
       tessedit_pageseg_mode: PSM.SINGLE_LINE,
       tessedit_char_whitelist: "",
     });
     const headerStageRes = await worker.recognize(headerStageCanvas);
     const headerBasicRes = await worker.recognize(headerBasicCanvas);
+    const headerTrainerRes = await worker.recognize(headerTrainerCanvas);
 
-    // Passo 2: Rodapé restrito a dígitos e "/" para ler 054/086 com muito mais precisão
+    // Passo 2: Rodapé (código da coleção CRI/PBL/MEP + dígitos 054/086 ou promo 086)
     await worker.setParameters({
       tessedit_pageseg_mode: PSM.SINGLE_LINE,
-      tessedit_char_whitelist: "0123456789/|",
+      tessedit_char_whitelist: "0123456789/|ABCDEFGHIJKLMNOPQRSTUVWXYZ ",
     });
     const footerRes = await worker.recognize(footerCanvas);
+    const footerHighRes = await worker.recognize(footerHighCanvas);
 
     // Passo 3: Leitura completa padrão (fallback de ataques / texto completo)
     await worker.setParameters({
@@ -134,15 +169,21 @@ export async function recognizeCardImage(
 
     const stageText = (headerStageRes.data.text ?? "").trim();
     const basicText = (headerBasicRes.data.text ?? "").trim();
-    const headerText = [stageText, basicText].filter(Boolean).join("\n");
-    const footerText = footerRes.data.text ?? "";
+    const trainerText = (headerTrainerRes.data.text ?? "").trim();
+    const headerText = [stageText, basicText, trainerText].filter(Boolean).join("\n");
+    const footerText = [footerRes.data.text ?? "", footerHighRes.data.text ?? ""].filter(Boolean).join("\n");
     const combined = [headerText, footerText, fullRes.data.text ?? ""].filter(Boolean).join("\n");
 
     return {
       text: combined,
       headerText,
       footerText,
-      confidence: Math.max(fullRes.data.confidence ?? 0, headerStageRes.data.confidence ?? 0, headerBasicRes.data.confidence ?? 0),
+      confidence: Math.max(
+        fullRes.data.confidence ?? 0,
+        headerStageRes.data.confidence ?? 0,
+        headerBasicRes.data.confidence ?? 0,
+        headerTrainerRes.data.confidence ?? 0,
+      ),
     };
   } finally {
     await import("tesseract.js")
@@ -160,7 +201,7 @@ export async function recognizeCardImage(
 function cleanLine(line: string): string {
   return line
     .replace(/\b(?:HP|PV|PS)\s*\d{1,3}\b.*$/i, "")
-    .replace(/\b(?:BASIC|B[ÁA]SICO|EST[ÁA]GIO\s*\d?|STAGE\s*\d?)\b/gi, " ")
+    .replace(/\b(?:BASIC|B[ÁA]SICO|EST[ÁA]GIO\s*\d?|STAGE\s*\d?|APOIADOR|SUPPORTER|TREINADOR|TRAINER|ITEM|EST[ÁA]DIO|STADIUM)\b/gi, " ")
     .replace(/^[\s|:;,.\-©]+|[\s|:;,.\-]+$/g, "")
     .replace(/\s+/g, " ")
     .trim();
@@ -176,23 +217,48 @@ export function extractOCRClues(text: string, headerText?: string, footerText?: 
     /^(?:basic|b[áa]sico|stage\s*\d?|est[áa]gio\s*\d?|evolui\s+de|evolves\s+from|pokemon|pok[eé]mon|trainer|treinador|supporter|apoiador|item|stadium|est[áa]dio|energy|energia|illustrator|ilust\.?|weakness|fraqueza|resistance|resist[êe]ncia|retreat|recuo|ability|habilidade|attack|n[°º]\s*\d+|no\.?|hp|pv|ps)\b/i;
 
   let name = "";
-  for (const rawLine of headerLines.slice(0, 8)) {
+  for (const rawLine of headerLines.slice(0, 10)) {
     const candidate = cleanLine(rawLine);
-    if (!candidate || ignored.test(candidate) || !/[a-záéíóúãõç]{2,}/i.test(candidate)) continue;
+    if (!candidate || ignored.test(candidate) || !/[a-záéíóúãõç]{3,}/i.test(candidate)) continue;
     if (/^\d{2,4}\s*$/.test(candidate)) continue;
+    // Ignora linhas curtas de ruído OCR com muitos símbolos (ex.: "a rl ER)")
+    const letters = (candidate.match(/[a-záéíóúãõç]/gi) ?? []).length;
+    if (letters < 3 || letters / candidate.replace(/\s+/g, "").length < 0.65) continue;
     name = candidate;
     break;
   }
 
   const footerSource = `${footerText ?? ""}\n${text}`;
-  const numberPattern = /(?:#|no\.?\s*)?\b(\d{1,3})\s*[\/|]\s*(\d{1,3})\b/gi;
+  const numberPattern = /(?:#|no\.?\s*)?\b(\d{1,3})\s*[\/|]\s*(\d{2,3})\b/gi;
   const matches = [...footerSource.matchAll(numberPattern)];
   const last = matches.length ? matches[matches.length - 1] : undefined;
 
+  let setCode: string | undefined;
+  const footerTokens = (footerSource.toUpperCase().match(/\b[A-Z]{3,5}\b/g) ?? []);
+  for (const rawTok of footerTokens) {
+    const tok = rawTok.endsWith("PT") && rawTok.length >= 5 ? rawTok.slice(0, -2).toLowerCase() : rawTok.toLowerCase();
+    if (PRINTED_SET_CODES[tok]) {
+      setCode = PRINTED_SET_CODES[tok];
+      break;
+    }
+  }
+
+  let collectorNumber = last?.[1] ?? "";
+  const collectorTotal = last?.[2] ?? "";
+
+  // Cartas Promo (ex.: "MEP PT 086" ou "SVP 086") não possuem "/total"
+  if (!collectorNumber && footerText) {
+    const promoNumMatch = footerText.match(/\b(\d{2,3})\b/);
+    if (promoNumMatch) {
+      collectorNumber = promoNumMatch[1];
+    }
+  }
+
   return {
     name,
-    collectorNumber: last?.[1] ?? "",
-    collectorTotal: last?.[2] ?? "",
+    collectorNumber,
+    collectorTotal,
+    setCode,
   };
 }
 

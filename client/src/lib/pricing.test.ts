@@ -1,11 +1,24 @@
 import { describe, expect, it } from "vitest";
+import {
+  buildAlbumPages,
+  computeBinderSlot,
+  formatMissingListText,
+  getCardOwnedQty,
+  summarizeOwnedBySet,
+} from "./album";
 import { extractOCRClues } from "./ocr";
 import type { CardCandidate, CardDetail, FxRates } from "./card-types";
 import { exportCollectionCsv } from "./collection";
 import { priceFor, suggestedSalePrice } from "./pricing";
 import { parseQueryInput, scoreCandidate } from "./tcg";
 import { compareMultiArt, selectPrimaryMatches, type MultiArtFingerprint, type RefArtFingerprint } from "./vision";
-import { packNibbleVector, quantizeVectorFromRgba, unpackNibbleVector } from "./vision-math";
+import {
+  buildCardPoseWindows,
+  compareFingerprints,
+  packNibbleVector,
+  quantizeVectorFromRgba,
+  unpackNibbleVector,
+} from "./vision-math";
 
 const rates: FxRates = {
   EURBRL: { bid: 6, timestamp: "2026-12-27T10:00:00Z" },
@@ -163,5 +176,100 @@ describe("selectPrimaryMatches", () => {
     }
     const q = quantizeVectorFromRgba(rgba, 96, 64);
     expect(q.length).toBe(288);
+  });
+
+  it("maintains high score under rainbow foil chroma glare while rejecting flat chameleon vectors", () => {
+    const ref = new Int8Array(288);
+    for (let i = 0; i < 192; i++) ref[i] = ((i * 5) % 13) - 6;
+    for (let i = 192; i < 288; i++) ref[i] = ((i * 3) % 9) - 4;
+
+    // Simula reflexo arco-íris forte em metade dos blocos de crominância (192..240) mantendo Luma fiel
+    const foilCaptured = new Int8Array(ref);
+    for (let i = 192; i < 240; i++) foilCaptured[i] = 7;
+
+    const flatChameleon = new Int8Array(288);
+    for (let i = 0; i < 40; i++) flatChameleon[i] = 6;
+
+    expect(compareFingerprints(foilCaptured, ref)).toBeGreaterThanOrEqual(85);
+    expect(compareFingerprints(foilCaptured, ref)).toBeGreaterThan(compareFingerprints(foilCaptured, flatChameleon) + 25);
+
+    const poses = buildCardPoseWindows(960, 1280);
+    expect(poses.length).toBeGreaterThan(30);
+  });
+
+  it("filters noisy header OCR garbage and extracts Trainer names, printed set codes, and Promo solo numbers", () => {
+    const trainerClues = extractOCRClues(
+      "a rl ER)\nApoiador TREINADOR\nPhilippe\nJ CRIPT 079/086",
+      "a rl ER)\nApoiador\nPhilippe",
+      "J CRIPT 079/086",
+    );
+    expect(trainerClues.name).toBe("Philippe");
+    expect(trainerClues.collectorNumber).toBe("079");
+    expect(trainerClues.collectorTotal).toBe("086");
+    expect(trainerClues.setCode).toBe("me04");
+
+    const promoClues = extractOCRClues("BÁSICO Slowpoke PS 80\nJ MEPPT 086", "BÁSICO Slowpoke PS 80", "J MEPPT 086");
+    expect(promoClues.name).toBe("Slowpoke");
+    expect(promoClues.collectorNumber).toBe("086");
+    expect(promoClues.collectorTotal).toBe("");
+    expect(promoClues.setCode).toBe("mep");
+  });
+});
+
+describe("Pokémon Sticker Album & 3x3 Binder Helpers", () => {
+  it("maps card number to exact 9-pocket binder page and pocket (e.g. #054 -> Page 6, Pocket 9)", () => {
+    expect(computeBinderSlot(1)).toEqual({ page: 1, pocket: 1, row: 1, col: 1 });
+    expect(computeBinderSlot(9)).toEqual({ page: 1, pocket: 9, row: 3, col: 3 });
+    expect(computeBinderSlot(10)).toEqual({ page: 2, pocket: 1, row: 1, col: 1 });
+    expect(computeBinderSlot(54)).toEqual({ page: 6, pocket: 9, row: 3, col: 3 });
+    expect(computeBinderSlot(79)).toEqual({ page: 9, pocket: 7, row: 3, col: 1 });
+  });
+
+  it("summarizes owned vs wishlist cards per set, pads 3x3 binder sheets, and formats missing checklist", () => {
+    const progress = summarizeOwnedBySet([
+      {
+        key: "me04-054:normal",
+        card: { ...card, set: { id: "me04", name: "Caos Ascendente", cardCount: { official: 86 } } },
+        variant: "normal",
+        quantity: 2,
+        addedAt: "2026-12-28T00:00:00Z",
+        shelf: "colecao",
+      },
+      {
+        key: "me04-079:normal",
+        card: {
+          id: "me04-079",
+          localId: "079",
+          name: "Philippe",
+          language: "pt",
+          set: { id: "me04", name: "Caos Ascendente", cardCount: { official: 86 } },
+        },
+        variant: "normal",
+        quantity: 1,
+        addedAt: "2026-12-28T00:00:00Z",
+        shelf: "wishlist",
+      },
+    ]);
+
+    const me04 = progress.get("me04");
+    expect(me04?.ownedCardIds.size).toBe(1);
+    expect(me04?.wishlistCardIds.has("me04-079")).toBe(true);
+    expect(getCardOwnedQty({ id: "me04-054", localId: "054", name: "Skuntank", language: "pt" }, me04)).toBe(2);
+    expect(getCardOwnedQty({ id: "me04-079", localId: "079", name: "Philippe", language: "pt" }, me04)).toBe(0);
+
+    const sampleCards: CardCandidate[] = Array.from({ length: 11 }, (_, i) => ({
+      id: `me04-${String(i + 1).padStart(3, "0")}`,
+      localId: String(i + 1).padStart(3, "0"),
+      name: `Card ${i + 1}`,
+      language: "pt",
+    }));
+    const sheets = buildAlbumPages(sampleCards, 9);
+    expect(sheets).toHaveLength(2);
+    expect(sheets[0].slots).toHaveLength(9);
+    expect(sheets[1].slots.filter((s) => s.card !== null)).toHaveLength(2);
+    expect(sheets[1].slots.filter((s) => s.card === null)).toHaveLength(7);
+
+    const txt = formatMissingListText("Caos Ascendente", [sampleCards[0]], 86);
+    expect(txt).toContain("#001/086 — Card 1");
   });
 });

@@ -28,6 +28,7 @@ import { useCollection } from "../contexts/CollectionContext";
 import type { BinderShelf, CardCondition, CardEntry, FxRates } from "../lib/card-types";
 import { CONDITION_LABELS, exportCollection, exportCollectionCsv, parseCollectionImport } from "../lib/collection";
 import { formatBRL, formatDate, formatSourcePrice, getFxRates, priceFor, suggestedSalePrice } from "../lib/pricing";
+import { setIdFromCardId } from "../lib/tcg";
 
 const SHELVES: Array<{ id: BinderShelf; label: string; emptyHint: string }> = [
   { id: "colecao", label: "Meu Fichário", emptyHint: "Cartas na sua pasta principal aparecerão aqui." },
@@ -188,7 +189,7 @@ export default function Home() {
               <Search size={17} /> Buscar no catálogo
             </Link>
             <Link href="/colecoes" className="button-secondary">
-              <Layers size={17} /> Ver coleções
+              <Layers size={17} /> Álbum & coleções
             </Link>
           </div>
         </div>
@@ -431,7 +432,19 @@ function OwnedCardTile({
         <span className="owned-game-pill">{GAME_TAG[entry.card.game ?? "pokemon"] ?? "TCG"}</span>
       </div>
       <div className="owned-body">
-        <div className="owned-set">{entry.card.set?.name ?? entry.card.id}</div>
+        <div className="owned-set">
+          {(entry.card.game ?? "pokemon") === "pokemon" ? (
+            <Link
+              href={`/colecoes?set=${encodeURIComponent(entry.card.set?.id || setIdFromCardId(entry.card.id))}`}
+              className="owned-set-link"
+              title="Abrir Álbum de Figurinhas desta coleção"
+            >
+              {entry.card.set?.name ?? entry.card.id}
+            </Link>
+          ) : (
+            (entry.card.set?.name ?? entry.card.id)
+          )}
+        </div>
         <h3 title={entry.card.name}>{entry.card.name}</h3>
         <div className="owned-meta">
           #{entry.card.localId}

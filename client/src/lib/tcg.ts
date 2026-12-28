@@ -1,4 +1,11 @@
 import type { CardCandidate, CardDetail, CardLanguage, PokemonSetSummary, TcgGame } from "./card-types";
+import {
+  ensureVisualIndexLoaded,
+  getIndexedImageById,
+  getIndexedPokemonSets,
+  getIndexedSetCards,
+  searchLocalCatalog,
+} from "./visual-index";
 
 const TCGDEX_API = "https://api.tcgdex.net/v2";
 const OPTCG_API = "https://optcgapi.com/api";
@@ -109,8 +116,15 @@ let setsIndexPromise: Promise<Map<string, PokemonSetSummary>> | undefined;
 const ptSetIds = new Set<string>();
 
 export async function getPokemonSets(language: "pt" | "en" = "pt"): Promise<PokemonSetSummary[]> {
-  const raw = await getJson<PokemonSetSummary[]>(`${TCGDEX_API}/${language}/sets`, SETS_TTL);
-  return [...raw].reverse();
+  try {
+    const raw = await getJson<PokemonSetSummary[]>(`${TCGDEX_API}/${language}/sets`, SETS_TTL);
+    return [...raw].reverse();
+  } catch (err) {
+    await ensureVisualIndexLoaded().catch(() => undefined);
+    const localSets = getIndexedPokemonSets();
+    if (localSets.length > 0) return localSets;
+    throw err;
+  }
 }
 
 async function getSetsOfficialCounts(): Promise<Map<string, PokemonSetSummary>> {
@@ -201,10 +215,26 @@ export async function searchPokemonCards(
   term: string,
   collectorNumber?: string,
   collectorTotal?: number,
+  setIdHint?: string,
 ): Promise<CardCandidate[]> {
   const parsed = parseQueryInput(term, collectorNumber, collectorTotal ? String(collectorTotal) : undefined);
+  const localHits = searchLocalCatalog(
+    parsed.cleanTerm || term,
+    parsed.collectorNumber ?? (parsed.promoNum ? String(parsed.promoNum) : collectorNumber),
+    parsed.collectorTotal ?? collectorTotal,
+    setIdHint ?? (parsed.promoPrefix ? PROMO_BY_ERA[parsed.promoPrefix] : undefined),
+    null,
+    48,
+  );
+
   if (parsed.promoPrefix && parsed.promoNum) {
-    return searchPokemonPromo(parsed.promoPrefix, parsed.promoNum);
+    const remotePromos = await searchPokemonPromo(parsed.promoPrefix, parsed.promoNum).catch(() => []);
+    const mergedPromo = new Map<string, CardCandidate>();
+    for (const c of [...localHits, ...remotePromos]) {
+      const prev = mergedPromo.get(c.id);
+      mergedPromo.set(c.id, { ...c, image: c.image || prev?.image });
+    }
+    return [...mergedPromo.values()];
   }
 
   const cleanTerm = parsed.cleanTerm;
@@ -230,21 +260,31 @@ export async function searchPokemonCards(
     }
   }
 
-  if (requests.length === 0) return [];
+  if (requests.length === 0 && localHits.length === 0) return [];
   const setsMap = await getSetsOfficialCounts().catch(() => new Map<string, PokemonSetSummary>());
 
-  // Se soubermos o total oficial impresso (ex.: /086), também buscamos direto nos sets com essa contagem exata
-  if (targetNumber && targetTotal) {
-    const matchingSetIds = [...setsMap.values()]
-      .filter((s) => s.cardCount?.official === targetTotal)
-      .slice(0, 6)
-      .map((s) => s.id);
+  // Se soubermos o total oficial impresso (ex.: /086) ou setIdHint (ex.: me04/mep), busca exatamente a carta no set!
+  if (targetNumber && (targetTotal || setIdHint)) {
+    const matchingSetIds = setIdHint
+      ? [setIdHint]
+      : [...setsMap.values()]
+          .filter((s) => s.cardCount?.official === targetTotal)
+          .slice(0, 8)
+          .map((s) => s.id);
+    const wantedNorm = normalizeCollectorNumber(targetNumber);
     for (const setId of matchingSetIds) {
       const setLang: "pt" | "en" = ptSetIds.has(setId) ? "pt" : "en";
       requests.push({
         language: setLang,
-        promise: getJson<{ cards?: Array<Omit<CardCandidate, "language">> }>(`${TCGDEX_API}/${setLang}/sets/${encodeURIComponent(setId)}`, SETS_TTL)
-          .then((s) => (s.cards ?? []).map((c) => ({ ...c, set: { id: setId } })))
+        promise: getJson<{ name?: string; cards?: Array<Omit<CardCandidate, "language">> }>(
+          `${TCGDEX_API}/${setLang}/sets/${encodeURIComponent(setId)}`,
+          SETS_TTL,
+        )
+          .then((s) =>
+            (s.cards ?? [])
+              .filter((c) => normalizeCollectorNumber(c.localId) === wantedNorm)
+              .map((c) => ({ ...c, set: { id: setId, name: s.name } })),
+          )
           .catch(() => []),
       });
     }
@@ -253,7 +293,10 @@ export async function searchPokemonCards(
   const responses = await Promise.allSettled(requests.map((r) => r.promise));
 
   const candidates = new Map<string, CardCandidate>();
-  let successfulLists = 0;
+  for (const loc of localHits) {
+    candidates.set(loc.id, loc);
+  }
+  let successfulLists = localHits.length > 0 ? 1 : 0;
 
   responses.forEach((response, index) => {
     if (response.status !== "fulfilled" || !Array.isArray(response.value)) return;
@@ -263,20 +306,21 @@ export async function searchPokemonCards(
       if (!raw?.id || !raw.name || !raw.localId) continue;
       const setId = raw.set?.id || setIdFromCardId(raw.id);
       const setMeta = setsMap.get(setId);
+      const prev = candidates.get(raw.id);
       const candidate: CardCandidate = {
         ...raw,
-        language,
+        image: raw.image || prev?.image,
+        language: prev?.language === "pt" ? "pt" : language,
         game: "pokemon",
         set: {
           id: setId,
-          name: raw.set?.name || setMeta?.name || setId.toUpperCase(),
+          name: raw.set?.name || prev?.set?.name || setMeta?.name || setId.toUpperCase(),
           logo: raw.set?.logo || setMeta?.logo,
           symbol: raw.set?.symbol || setMeta?.symbol,
-          cardCount: raw.set?.cardCount || setMeta?.cardCount,
+          cardCount: raw.set?.cardCount || prev?.set?.cardCount || setMeta?.cardCount,
         },
       };
-      const prev = candidates.get(candidate.id);
-      if (!prev || (prev.language !== "pt" && language === "pt")) {
+      if (!prev || (prev.language !== "pt" && language === "pt") || (!prev.image && candidate.image)) {
         candidates.set(candidate.id, candidate);
       }
     }
@@ -332,9 +376,10 @@ export async function searchCards(
   collectorNumber?: string,
   collectorTotal?: number,
   game: TcgGame = "pokemon",
+  setIdHint?: string,
 ): Promise<CardCandidate[]> {
   if (game === "pokemon") {
-    return searchPokemonCards(term, collectorNumber, collectorTotal);
+    return searchPokemonCards(term, collectorNumber, collectorTotal, setIdHint);
   }
 
   const q = term.trim();
@@ -413,6 +458,7 @@ export async function searchCards(
 }
 
 export async function getPokemonSetCards(setId: string): Promise<{ set: PokemonSetSummary; cards: CardCandidate[] }> {
+  await ensureVisualIndexLoaded().catch(() => undefined);
   const [ptRes, enRes] = await Promise.allSettled([
     getJson<PokemonSetSummary & { cards?: Array<Omit<CardCandidate, "language">> }>(`${TCGDEX_API}/pt/sets/${encodeURIComponent(setId)}`, SETS_TTL),
     getJson<PokemonSetSummary & { cards?: Array<Omit<CardCandidate, "language">> }>(`${TCGDEX_API}/en/sets/${encodeURIComponent(setId)}`, SETS_TTL),
@@ -420,17 +466,22 @@ export async function getPokemonSetCards(setId: string): Promise<{ set: PokemonS
   const ptSet = ptRes.status === "fulfilled" ? ptRes.value : undefined;
   const enSet = enRes.status === "fulfilled" ? enRes.value : undefined;
   const baseSet = ptSet || enSet;
-  if (!baseSet) throw new Error("Coleção não encontrada no catálogo TCGdex.");
+  if (!baseSet) {
+    const offlineFallback = getIndexedSetCards(setId);
+    if (offlineFallback) return offlineFallback;
+    throw new Error("Coleção não encontrada no catálogo TCGdex.");
+  }
 
   const ptCards = new Map((ptSet?.cards || []).map((c) => [c.id, c]));
   const rawList = enSet?.cards?.length ? enSet.cards : ptSet?.cards || [];
   const cards: CardCandidate[] = rawList.map((c) => {
     const ptCard = ptCards.get(c.id);
+    const fallbackImg = getIndexedImageById(c.id);
     return {
       id: c.id,
       localId: ptCard?.localId || c.localId,
       name: ptCard?.name || c.name,
-      image: ptCard?.image || c.image,
+      image: ptCard?.image || c.image || fallbackImg,
       language: ptCard ? "pt" : "en",
       game: "pokemon",
       set: {
@@ -474,21 +525,57 @@ export async function getCardDetail(candidate: CardCandidate): Promise<CardDetai
   }
 
   const [localizedRes, marketRes] = await Promise.allSettled([
-    getPokemonCard("pt", candidate.id),
+    candidate.language === "en" ? Promise.reject(new Error("en-only")) : getPokemonCard("pt", candidate.id),
     getPokemonCard("en", candidate.id),
   ]);
   const localized = localizedRes.status === "fulfilled" ? localizedRes.value : undefined;
   const market = marketRes.status === "fulfilled" ? marketRes.value : undefined;
 
   if (!localized && !market) {
-    throw new Error("Não consegui abrir os detalhes desta carta no TCGdex.");
+    // Fallback offline quando estiver sem internet usando o candidato local
+    return {
+      id: candidate.id,
+      localId: candidate.localId,
+      name: candidate.name,
+      image: candidate.image,
+      set: candidate.set,
+      rarity: candidate.rarity,
+      language: candidate.language,
+      game: "pokemon",
+    };
   }
   const base = market ?? localized!;
+
+  // Recupera arte oficial via TCGplayer CDN para promos sem campo image no TCGdex (ex.: Slowpoke mep-086)
+  let resolvedImage = localized?.image || base.image || candidate.image;
+  if (!resolvedImage) {
+    const vdList = (market?.variants_detailed ?? localized?.variants_detailed ?? []) as Array<{
+      thirdParty?: { tcgplayer?: number };
+    }>;
+    let tcgPid = vdList.find((v) => v.thirdParty?.tcgplayer)?.thirdParty?.tcgplayer;
+    if (!tcgPid) {
+      const tcgPricing = (market?.pricing?.tcgplayer ?? localized?.pricing?.tcgplayer) as
+        | Record<string, { productId?: number }>
+        | undefined;
+      if (tcgPricing) {
+        for (const val of Object.values(tcgPricing)) {
+          if (val && typeof val === "object" && typeof val.productId === "number") {
+            tcgPid = val.productId;
+            break;
+          }
+        }
+      }
+    }
+    if (tcgPid) {
+      resolvedImage = `https://tcgplayer-cdn.tcgplayer.com/product/${tcgPid}_in_1000x1000.jpg`;
+    }
+  }
+
   return {
     ...base,
     name: localized?.name || base.name,
     localId: localized?.localId || base.localId,
-    image: localized?.image || base.image || candidate.image,
+    image: resolvedImage,
     set: localized?.set?.name ? { ...base.set, ...localized.set, cardCount: base.set?.cardCount ?? localized.set?.cardCount } : base.set,
     rarity: localized?.rarity || base.rarity,
     language: localized ? "pt" : "en",

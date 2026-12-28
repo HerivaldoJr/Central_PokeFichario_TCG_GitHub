@@ -5,15 +5,29 @@
  * - Análise em tempo real de nitidez + estabilidade para Auto-Captura sem clicar no botão
  */
 import type { CardCandidate } from "./card-types";
-import { ART_H, ART_W, compareFingerprints, quantizeVectorFromRgba } from "./vision-math";
+import {
+  ART_H,
+  ART_W,
+  buildCardPoseWindows,
+  compareFingerprints,
+  packNibbleVector,
+  quantizeVectorFromRgba,
+} from "./vision-math";
 
 export { compareFingerprints };
+
+export interface PoseSample {
+  vec: Int8Array;
+  packed: Uint8Array;
+  cardBox: [number, number, number, number];
+}
 
 export interface MultiArtFingerprint {
   std: Int8Array;
   tight: Int8Array;
   wide: Int8Array;
   full: Int8Array;
+  poses?: PoseSample[];
 }
 
 export interface RefArtFingerprint {
@@ -126,6 +140,83 @@ export function trimCardMargins(canvas: HTMLCanvasElement): HTMLCanvasElement {
   return out;
 }
 
+/**
+ * Recorta um sub-retângulo normalizado [cx, cy, cw, ch] de um canvas para alinhar o OCR à carta detectada.
+ */
+export function cropCanvasToCardBox(
+  canvas: HTMLCanvasElement,
+  cardBox: [number, number, number, number],
+): HTMLCanvasElement {
+  const [cx, cy, cw, ch] = cardBox;
+  if (cx < 0.015 && cy < 0.015 && cw > 0.96 && ch > 0.96) return canvas;
+  const sx = Math.max(0, Math.round(canvas.width * cx));
+  const sy = Math.max(0, Math.round(canvas.height * cy));
+  const sw = Math.max(64, Math.min(canvas.width - sx, Math.round(canvas.width * cw)));
+  const sh = Math.max(96, Math.min(canvas.height - sy, Math.round(canvas.height * ch)));
+  const out = document.createElement("canvas");
+  out.width = sw;
+  out.height = sh;
+  const ctx = out.getContext("2d", { willReadFrequently: true });
+  if (!ctx) return canvas;
+  ctx.drawImage(canvas, sx, sy, sw, sh, 0, 0, sw, sh);
+  return out;
+}
+
+/**
+ * Extrai um sub-retângulo de um buffer RGBA em memória para 96x64 usando interpolação bilinear pura (zero DOM).
+ */
+function samplePoseFromWorkRgba(
+  workRgba: Uint8ClampedArray,
+  workW: number,
+  workH: number,
+  rx: number,
+  ry: number,
+  rw: number,
+  rh: number,
+  outRgba: Uint8Array,
+): Int8Array {
+  const sx0 = Math.max(0, workW * rx);
+  const sy0 = Math.max(0, workH * ry);
+  const sw = Math.max(8, Math.min(workW - sx0, workW * rw));
+  const sh = Math.max(8, Math.min(workH - sy0, workH * rh));
+
+  for (let dy = 0; dy < ART_H; dy++) {
+    const fy = sy0 + ((dy + 0.5) / ART_H) * sh - 0.5;
+    const y0 = Math.max(0, Math.min(workH - 1, Math.floor(fy)));
+    const y1 = Math.min(workH - 1, y0 + 1);
+    const wy = Math.max(0, fy - y0);
+    const wy0 = 1 - wy;
+    for (let dx = 0; dx < ART_W; dx++) {
+      const fx = sx0 + ((dx + 0.5) / ART_W) * sw - 0.5;
+      const x0 = Math.max(0, Math.min(workW - 1, Math.floor(fx)));
+      const x1 = Math.min(workW - 1, x0 + 1);
+      const wx = Math.max(0, fx - x0);
+      const wx0 = 1 - wx;
+
+      const i00 = (y0 * workW + x0) * 4;
+      const i10 = (y0 * workW + x1) * 4;
+      const i01 = (y1 * workW + x0) * 4;
+      const i11 = (y1 * workW + x1) * 4;
+      const o = (dy * ART_W + dx) * 4;
+
+      const w00 = wx0 * wy0;
+      const w10 = wx * wy0;
+      const w01 = wx0 * wy;
+      const w11 = wx * wy;
+
+      outRgba[o] = Math.round(workRgba[i00] * w00 + workRgba[i10] * w10 + workRgba[i01] * w01 + workRgba[i11] * w11);
+      outRgba[o + 1] = Math.round(
+        workRgba[i00 + 1] * w00 + workRgba[i10 + 1] * w10 + workRgba[i01 + 1] * w01 + workRgba[i11 + 1] * w11,
+      );
+      outRgba[o + 2] = Math.round(
+        workRgba[i00 + 2] * w00 + workRgba[i10 + 2] * w10 + workRgba[i01 + 2] * w01 + workRgba[i11 + 2] * w11,
+      );
+      outRgba[o + 3] = 255;
+    }
+  }
+  return quantizeVectorFromRgba(outRgba, ART_W, ART_H);
+}
+
 export function computeArtFingerprint(source: CanvasImageSource, srcW: number, srcH: number): Int8Array | null {
   return buildZoneVector(source, srcW, srcH, 0.09, 0.16, 0.82, 0.36);
 }
@@ -136,15 +227,45 @@ export function computeMultiArtFingerprints(source: CanvasImageSource, srcW: num
   const wide = buildZoneVector(source, srcW, srcH, 0.06, 0.13, 0.88, 0.4);
   const full = buildZoneVector(source, srcW, srcH, 0.08, 0.11, 0.84, 0.74);
   if (!std || !tight || !wide || !full) return null;
-  return { std, tight, wide, full };
+
+  // Pirâmide rápida em único canvas de trabalho (320x420) para fotos reais com mão/joelho/inclinação leve
+  const workW = 320;
+  const workH = Math.max(240, Math.min(560, Math.round((srcH / Math.max(1, srcW)) * workW)));
+  const workCanvas = document.createElement("canvas");
+  workCanvas.width = workW;
+  workCanvas.height = workH;
+  const wctx = workCanvas.getContext("2d", { willReadFrequently: true });
+  const poses: PoseSample[] = [{ vec: std, packed: packNibbleVector(std), cardBox: [0, 0, 1, 1] }];
+
+  if (wctx) {
+    wctx.drawImage(source, 0, 0, workW, workH);
+    const workRgba = wctx.getImageData(0, 0, workW, workH).data;
+    const scratch = new Uint8Array(ART_W * ART_H * 4);
+    const windows = buildCardPoseWindows(srcW, srcH);
+    for (let i = 1; i < windows.length; i++) {
+      const { artBox, cardBox } = windows[i];
+      const vec = samplePoseFromWorkRgba(workRgba, workW, workH, artBox[0], artBox[1], artBox[2], artBox[3], scratch);
+      poses.push({ vec, packed: packNibbleVector(vec), cardBox });
+    }
+  }
+
+  return { std, tight, wide, full, poses };
 }
 
 export function compareMultiArt(captured: MultiArtFingerprint, ref: RefArtFingerprint): number {
-  const s1 = compareFingerprints(captured.std, ref.std);
-  const s2 = compareFingerprints(captured.tight, ref.std);
-  const s3 = compareFingerprints(captured.wide, ref.std);
-  const sFull = Math.round(compareFingerprints(captured.full, ref.full) * 0.96);
-  return Math.max(s1, s2, s3, sFull);
+  let best = Math.max(
+    compareFingerprints(captured.std, ref.std),
+    compareFingerprints(captured.tight, ref.std),
+    compareFingerprints(captured.wide, ref.std),
+    Math.round(compareFingerprints(captured.full, ref.full) * 0.96),
+  );
+  if (captured.poses) {
+    for (let i = 1; i < captured.poses.length; i++) {
+      const sc = compareFingerprints(captured.poses[i].vec, ref.std);
+      if (sc > best) best = sc;
+    }
+  }
+  return best;
 }
 
 export async function fingerprintFromUrl(url: string): Promise<RefArtFingerprint | null> {
@@ -269,18 +390,20 @@ export function selectPrimaryMatches(ranked: CardCandidate[]): MatchPartition {
   const numberConfirmed = Boolean(top.matchReason?.includes("Nº + Total"));
 
   const strongConfidence =
-    topScore >= 85 ||
-    (topScore >= 75 && (topScore - secondScore >= 18 || numberConfirmed));
+    topScore >= 84 ||
+    (topScore >= 68 && topScore - secondScore >= 10) ||
+    (topScore >= 54 && numberConfirmed && topScore - secondScore >= 6) ||
+    (topScore >= 72 && numberConfirmed);
 
   if (!strongConfidence) {
     return { primary: ranked, alternatives: [], isExact: false };
   }
 
-  const cutoff = Math.max(72, topScore - 12);
+  const cutoff = Math.max(68, topScore - 9);
   const primary = ranked.filter((item, idx) => {
     if (idx === 0) return true;
     const score = item.visualScore ?? 0;
-    if (numberConfirmed && !item.matchReason?.includes("Nº + Total")) return false;
+    if (numberConfirmed && !item.matchReason?.includes("Nº")) return false;
     return score >= cutoff;
   });
 
@@ -290,6 +413,6 @@ export function selectPrimaryMatches(ranked: CardCandidate[]): MatchPartition {
   return {
     primary,
     alternatives,
-    isExact: primary.length === 1 || topScore >= 85,
+    isExact: primary.length === 1 || topScore >= 84,
   };
 }

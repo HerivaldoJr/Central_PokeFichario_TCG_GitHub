@@ -33,6 +33,7 @@ import {
   analyzeLiveGuideFrame,
   compareMultiArt,
   computeMultiArtFingerprints,
+  cropCanvasToCardBox,
   fingerprintFromUrl,
   selectPrimaryMatches,
   trimCardMargins,
@@ -41,7 +42,9 @@ import {
 import {
   ensureVisualIndexLoaded,
   getVisualIndexStats,
-  searchVisualIndex,
+  scoreCardVisualById,
+  searchLocalCatalog,
+  searchVisualIndexWithPose,
   type VisualIndexStats,
 } from "../lib/visual-index";
 
@@ -172,25 +175,50 @@ export default function ScannerPage() {
     ): Promise<CardCandidate[]> => {
       const wantedNum = targetNum ? normalizeCollectorNumber(targetNum) : "";
       const normQuery = cleanName ? normalizeText(cleanName) : "";
+
+      // Nunca deixa texto OCR ruidoso esconder cartas onde Nº + Total batem!
+      const exactNumMatches = wantedNum
+        ? rawList.filter((c) => {
+            const actual = normalizeCollectorNumber(c.localId);
+            if (actual !== wantedNum) return false;
+            return targetTotal ? c.set?.cardCount?.official === targetTotal : true;
+          })
+        : [];
       const nameMatches = normQuery
         ? rawList.filter((c) => normalizeText(c.name).includes(normQuery))
         : [];
-      const prioritized = nameMatches.length >= 2 ? nameMatches : rawList;
-      const topHead = prioritized.slice(0, 24);
+
+      const orderedPool: CardCandidate[] = [];
+      const seenPool = new Set<string>();
+      for (const c of [...exactNumMatches, ...nameMatches, ...rawList]) {
+        const k = `${c.language}:${c.id}`;
+        if (!seenPool.has(k)) {
+          seenPool.add(k);
+          orderedPool.push(c);
+        }
+      }
+
+      const topHead = orderedPool.slice(0, 32);
       const topKeys = new Set(topHead.map((c) => `${c.language}:${c.id}`));
-      const tail = rawList.filter((c) => !topKeys.has(`${c.language}:${c.id}`));
+      const tail = orderedPool.filter((c) => !topKeys.has(`${c.language}:${c.id}`));
 
       const enrichedHead = await Promise.all(
         topHead.map(async (c) => {
           const reasons: string[] = [];
+          if (c.matchReason && !c.matchReason.includes("Nº")) {
+            reasons.push(c.matchReason);
+          }
           const actualNum = normalizeCollectorNumber(c.localId);
           const setOfficial = c.set?.cardCount?.official;
           if (wantedNum && actualNum === wantedNum) {
-            reasons.push(targetTotal && setOfficial === targetTotal ? "Nº + Total batem" : "Nº bate");
+            reasons.unshift(targetTotal && setOfficial === targetTotal ? "Nº + Total batem" : "Nº bate");
           }
 
-          let visualScore: number | undefined;
-          if (fp && c.image) {
+          let visualScore: number | undefined = c.visualScore;
+          if (fp && visualScore === undefined) {
+            visualScore = scoreCardVisualById(c.id, fp);
+          }
+          if (fp && visualScore === undefined && c.image) {
             const url = cardImageUrl(c.image, "low");
             if (url) {
               const refFp = await fingerprintFromUrl(url);
@@ -203,7 +231,7 @@ export default function ScannerPage() {
           return {
             ...c,
             visualScore,
-            matchReason: reasons.join(" · ") || undefined,
+            matchReason: [...new Set(reasons)].join(" · ") || undefined,
           };
         }),
       );
@@ -222,29 +250,60 @@ export default function ScannerPage() {
       collectorTotalStr?: string,
       fp: MultiArtFingerprint | null = capturedFp,
       fillMissingMeta = false,
+      setCodeHint?: string,
+      turboPool: CardCandidate[] = [],
     ) => {
       const clean = term.trim();
       const num = collectorNumber?.trim();
       const tot = collectorTotalStr ? Number(collectorTotalStr) || undefined : undefined;
-      if (!clean && !num) return;
+      if (!clean && !num && !setCodeHint && turboPool.length === 0) return;
 
       setSearching(true);
       setSearchError("");
       setShowAlternatives(false);
       setWinnerDetail(null);
       try {
-        const initial = await searchCards(clean, num, tot, "pokemon");
-        const ranked = await rankWithVisual(initial, fp, num, tot, clean);
+        const localMatches = searchLocalCatalog(clean, num, tot, setCodeHint, fp, 36);
+        let remoteMatches: CardCandidate[] = [];
+        if (clean || num || setCodeHint) {
+          remoteMatches = await searchCards(clean, num, tot, "pokemon", setCodeHint).catch(() => []);
+        }
+
+        const mergedMap = new Map<string, CardCandidate>();
+        for (const item of [...localMatches, ...remoteMatches, ...turboPool]) {
+          const prev = mergedMap.get(item.id);
+          if (!prev) {
+            mergedMap.set(item.id, item);
+          } else {
+            mergedMap.set(item.id, {
+              ...prev,
+              ...item,
+              language: prev.language === "pt" || item.language === "pt" ? "pt" : item.language,
+              image: item.image || prev.image,
+              visualScore:
+                typeof prev.visualScore === "number" && typeof item.visualScore === "number"
+                  ? Math.max(prev.visualScore, item.visualScore)
+                  : (prev.visualScore ?? item.visualScore),
+              matchReason: prev.matchReason?.includes("Nº") ? prev.matchReason : (item.matchReason ?? prev.matchReason),
+            });
+          }
+        }
+
+        const ranked = await rankWithVisual([...mergedMap.values()], fp, num, tot, clean);
         setCandidates(ranked);
 
         if (fillMissingMeta) {
           const part = selectPrimaryMatches(ranked);
           const top = part.primary[0];
           if (part.isExact && part.primary.length === 1 && top) {
-            const strongArt = (top.visualScore ?? 0) >= 88;
+            const strongArt = (top.visualScore ?? 0) >= 68;
+            const numMatched = Boolean(top.matchReason?.includes("Nº"));
+            if (top.name && (strongArt || numMatched)) setNameQuery(top.name);
             if ((!num || strongArt) && top.localId) setNumberQuery(top.localId);
             if ((!tot || strongArt) && top.set?.cardCount?.official) {
               setTotalQuery(String(top.set.cardCount.official).padStart(3, "0"));
+            } else if (!top.set?.cardCount?.official && strongArt) {
+              setTotalQuery("");
             }
           }
         }
@@ -270,17 +329,31 @@ export default function ScannerPage() {
       const canvas = trimCardMargins(rawCanvas);
       setPreviewUrl(canvas.toDataURL("image/jpeg", 0.92));
 
-      const artFp = computeMultiArtFingerprints(canvas, canvas.width, canvas.height);
-      setCapturedFp(artFp);
-      const turboResults = artFp && indexStats.ready ? searchVisualIndex(artFp, 24) : [];
-
       try {
-        // 1. Modo Turbo: comparação direta contra todo o catálogo em IndexedDB (< 30 ms, zero OCR prévio!)
-        if (turboResults.length > 0) {
-          const turboPart = selectPrimaryMatches(turboResults);
-          const top = turboResults[0];
+        const liveStats = indexStats.ready ? indexStats : await ensureVisualIndexLoaded();
+        if (!indexStats.ready && liveStats.ready) {
+          setIndexStats(liveStats);
+        }
 
-          if (top && (top.visualScore ?? 0) >= 82 && turboPart.isExact && turboPart.primary.length === 1) {
+        const artFp = computeMultiArtFingerprints(canvas, canvas.width, canvas.height);
+        setCapturedFp(artFp);
+        const visualSearch =
+          artFp && liveStats.ready
+            ? searchVisualIndexWithPose(artFp, 24)
+            : { candidates: [] as CardCandidate[], bestCardBox: [0, 0, 1, 1] as [number, number, number, number] };
+        const turboResults = visualSearch.candidates;
+
+        // 1. Modo Turbo Multi-Pose: comparação direta contra todo o catálogo em IndexedDB (< 50 ms, zero OCR prévio!)
+        if (turboResults.length > 0) {
+          const top = turboResults[0];
+          const second = turboResults[1];
+          const topScore = top?.visualScore ?? 0;
+          const secondScore = second?.visualScore ?? 0;
+          const clearVisualLock = Boolean(
+            top && (topScore >= 84 || (topScore >= 68 && topScore - secondScore >= 10)),
+          );
+
+          if (clearVisualLock && top) {
             if (typeof navigator.vibrate === "function") {
               try {
                 navigator.vibrate(45);
@@ -289,13 +362,15 @@ export default function ScannerPage() {
               }
             }
             setCandidates(turboResults);
-            setConfidence(top.visualScore ?? 95);
+            setConfidence(topScore);
             setNameQuery(top.name);
             setNumberQuery(top.localId);
-            if (top.set?.cardCount?.official) {
-              setTotalQuery(String(top.set.cardCount.official).padStart(3, "0"));
-            }
-            setRecognizedText(`[Modo Turbo Instantâneo (${indexStats.count} cartas em IndexedDB) — match visual direto sem OCR prévio]`);
+            setTotalQuery(
+              top.set?.cardCount?.official ? String(top.set.cardCount.official).padStart(3, "0") : "",
+            );
+            setRecognizedText(
+              `[Modo Turbo Instantâneo (${liveStats.count} cartas em IndexedDB) — match visual multi-pose ${topScore}% sem OCR prévio]`,
+            );
             if (!fromAuto) {
               setTimeout(() => resultsRef.current?.scrollIntoView({ behavior: "smooth", block: "start" }), 60);
             } else {
@@ -306,8 +381,9 @@ export default function ScannerPage() {
           }
         }
 
-        // 2. Apoio / Desempate: Tesseract OCR quando houver gêmeos visuais ou arte abaixo de 82%
-        const result = await recognizeCardImage(canvas, setOcrProgress);
+        // 2. Desempate Híbrido (Foil intenso / Reprints idênticos): recorta a carta pela pose detectada e roda OCR + fusão local
+        const alignedOcrCanvas = cropCanvasToCardBox(canvas, visualSearch.bestCardBox);
+        const result = await recognizeCardImage(alignedOcrCanvas, setOcrProgress);
         const clues = extractOCRClues(result.text, result.headerText, result.footerText);
         setRecognizedText(result.text);
         setConfidence(Math.round(result.confidence));
@@ -319,29 +395,19 @@ export default function ScannerPage() {
           setTimeout(() => resultsRef.current?.scrollIntoView({ behavior: "smooth", block: "start" }), 60);
         }
 
-        if (clues.name || clues.collectorNumber) {
-          try {
-            await lookupCandidates(clues.name, clues.collectorNumber, clues.collectorTotal, artFp, true);
-          } catch {
-            // Se estiver offline no modo PWA, aproveita os candidatos do índice visual local ranqueados com OCR
-            if (turboResults.length > 0) {
-              const totNum = clues.collectorTotal ? Number(clues.collectorTotal) || undefined : undefined;
-              const reranked = [...turboResults].sort(
-                (a, b) => scoreCandidate(b, clues.name, clues.collectorNumber, totNum) - scoreCandidate(a, clues.name, clues.collectorNumber, totNum),
-              );
-              setSearchError("");
-              setCandidates(reranked);
-            }
-          }
+        if (clues.name || clues.collectorNumber || clues.setCode || turboResults.length > 0) {
+          await lookupCandidates(
+            clues.name,
+            clues.collectorNumber,
+            clues.collectorTotal,
+            artFp,
+            true,
+            clues.setCode,
+            turboResults,
+          );
           if (fromAuto) {
             setAutoState("paused");
             clearStreakRef.current = 0;
-          }
-        } else if (turboResults.length > 0) {
-          setCandidates(turboResults);
-          if (fromAuto) {
-            setAutoState("idle");
-            steadyStreakRef.current = 0;
           }
         } else {
           setSearchError("Não consegui ler nome ou número nítidos. Digite abaixo ou aproxime a carta.");

@@ -7,7 +7,7 @@ import { HAS_AUTH_GATE, lockSession } from "./AuthGate";
 
 const links = [
   { href: "/", label: "Meu fichário", icon: Album },
-  { href: "/colecoes", label: "Coleções", icon: Layers },
+  { href: "/colecoes", label: "Álbum & Coleções", icon: Layers },
   { href: "/buscar", label: "Buscar cartas", icon: Search },
   { href: "/scanner", label: "Scanner", icon: Camera },
 ];
